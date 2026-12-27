@@ -1,0 +1,12 @@
+﻿<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.adkatel.oldchat2</string>
+<key>CFBundleIconFile</key><string>Icon.png</string>
+<key>CFBundleName</key><string>OldChat</string>
+<key>CFBundleDisplayName</key><string>&#26087;&#32842;</string>
+<key>CFBundleExecutable</key><string>OldChat</string>
+<key>CFBundleVersion</key><string>0.4.107</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>MinimumOSVersion</key><string>2.0</string>
+</dict></plist>
+

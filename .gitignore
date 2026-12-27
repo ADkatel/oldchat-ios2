@@ -1,0 +1,7 @@
+# Build output and packages (distributed through GitHub Releases)
+*.ipa
+build/
+__pycache__/
+*.pyc
+*.log
+.DS_Store
