@@ -93,6 +93,21 @@ verify_package.py        IPA structure and architecture validation
 - Some modern emoji, media scopes and protocol extensions are display-only or limited.
 - Keep a rollback build and a device-data backup before upgrading.
 
+## iOS 12 version
+
+For newer legacy devices, upstream provides a UIKit variant targeting iOS 12:
+
+- [OldChat for iOS 12 (UIKit, ios12 branch)](https://github.com/ningweb1145/oldchat-ios/tree/ios12)
+- [Upstream repository and releases](https://github.com/ningweb1145/oldchat-ios/releases)
+
+The iOS 12 build is maintained upstream. This repository targets iPhone OS 2; both clients use the same protocol and service.
+
+## Support and thanks
+
+Thanks to [ningweb1145](https://github.com/ningweb1145) and the upstream contributors. The OldChat protocol, API documentation and parts of the implementation come from `oldchat-ios`; this iPhone OS 2 port would not have been possible without the upstream open-source work.
+
+This is an unofficial port. Compatibility, build tooling and testing follow the state of this repository. For iOS 12 devices, use the upstream `ios12` branch and support the upstream project.
+
 ## Credits and license
 
 - Upstream project: [ningweb1145/oldchat-ios](https://github.com/ningweb1145/oldchat-ios) (MIT)

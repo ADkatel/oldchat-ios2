@@ -93,6 +93,21 @@ verify_package.py        IPA 结构与架构校验
 - 部分现代表情、媒体范围和协议扩展只提供静态或受限展示。
 - 升级前请保留可回退的旧版本与设备数据备份。
 
+## iOS 12 版本
+
+如果需要在较新的旧设备上使用旧聊，上游提供了适配 iOS 12 的 UIKit 版本：
+
+- [旧聊 iOS 12 版（UIKit，ios12 分支）](https://github.com/ningweb1145/oldchat-ios/tree/ios12)
+- [上游仓库与 Releases](https://github.com/ningweb1145/oldchat-ios/releases)
+
+iOS 12 版本由上游维护；本项目面向 iPhone OS 2，二者共用同一套协议与服务。
+
+## 支持与感谢
+
+感谢 [ningweb1145](https://github.com/ningweb1145) 及上游项目的贡献者。旧聊的协议、接口与部分实现来自 `oldchat-ios`；没有上游的开源工作，本项目无法完成 iPhone OS 2 移植。
+
+本项目是非官方移植，兼容性、构建工具和测试以本仓库的实际状态为准。若使用 iOS 12 设备，建议直接使用上游的 `ios12` 分支，并支持上游项目。
+
 ## 致谢与许可
 
 - 上游项目：[ningweb1145/oldchat-ios](https://github.com/ningweb1145/oldchat-ios)（MIT）
