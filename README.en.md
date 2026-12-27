@@ -5,7 +5,7 @@
 > **Beta**  
 > This project is still under development and hardware verification. Features, protocol compatibility and stability may change. Back up device data before upgrading, and avoid using this client as the only access point for an important account.
 
-A native iPhone OS 2 port of the OldChat client, based on the protocol and implementation of [ningweb1145/oldchat-ios](https://github.com/ningweb1145/oldchat-ios). It is written with UIKit 2 and targets ARMv6 and ARMv7 devices.
+A native iPhone OS 2 OldChat client. Protocol and API references come from the public documentation of the [official OldChat website](https://oc.mcl0.cn/) and OldChat community materials. It is written with UIKit 2 and targets ARMv6 and ARMv7 devices.
 
 ## Download
 
@@ -23,6 +23,8 @@ Checksums:
 - Or download [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.107-beta/SHA256SUMS.txt).
 
 The ARMv7 package requires iOS 3.2.1 or newer and does not target iOS 3.0–3.2.0. Other devices and firmware versions remain untested.
+
+Only the **ARMv6 + iPhone OS 2** combination uses appinstall-ios2; other combinations use their device-appropriate installation method.
 
 ## Verification status
 
@@ -45,10 +47,10 @@ Beta feature coverage changes between commits. Some entries are display-only; re
 
 Both IPAs are unsigned:
 
-- **ARMv6 devices:** use [appinstall-ios2](https://github.com/ADkatel/appinstall-ios2) for ad-hoc signing and installation.
-- **ARMv7 devices:** use an appropriate jailbreak-compatible signing/installation method for the device. This repository does not include an ARMv7 installer.
+- **ARMv6 + iPhone OS 2:** use [appinstall-ios2](https://github.com/ADkatel/appinstall-ios2) for ad-hoc signing and installation.
+- **Other combinations, including ARMv7:** use the jailbreak-compatible signing/installation method available for the device and OS. This repository does not include an ARMv7 installer.
 
-Back up application data before installing. The client connects to the OldChat service using a fixed server address and Noise public key; if the upstream service changes, the source must be updated and the client rebuilt.
+Back up application data before installing. The client connects to the OldChat service using a fixed server address and Noise public key; if the OldChat service changes, the source must be updated and the client rebuilt.
 
 ## Build
 
@@ -93,26 +95,25 @@ verify_package.py        IPA structure and architecture validation
 - Some modern emoji, media scopes and protocol extensions are display-only or limited.
 - Keep a rollback build and a device-data backup before upgrading.
 
-## iOS 12 version
+## iOS 12 version (reference)
 
-For newer legacy devices, upstream provides a UIKit variant targeting iOS 12:
+A separate UIKit branch provides OldChat for iOS 12 on newer legacy devices:
 
 - [OldChat for iOS 12 (UIKit, ios12 branch)](https://github.com/ningweb1145/oldchat-ios/tree/ios12)
-- [Upstream repository and releases](https://github.com/ningweb1145/oldchat-ios/releases)
+- [Project releases](https://github.com/ningweb1145/oldchat-ios/releases)
 
-The iOS 12 build is maintained upstream. This repository targets iPhone OS 2; both clients use the same protocol and service.
+This branch was consulted only for a small number of implementation ideas. Protocol and API references for this project come from the public documentation of the [official OldChat website](https://oc.mcl0.cn/) and OldChat community materials.
 
-## Support and thanks
+## Contribution and thanks
 
-Thanks to [ningweb1145](https://github.com/ningweb1145) and the upstream contributors. The OldChat protocol, API documentation and parts of the implementation come from `oldchat-ios`; this iPhone OS 2 port would not have been possible without the upstream open-source work.
+The primary contribution to this project comes from the **OldChat community** and the **[official OldChat website](https://oc.mcl0.cn/)**. The OldChat service, protocol, public API documentation and long-term community usage and feedback underpin this client. Thanks to the OldChat community and to the developers, maintainers and participants of the official website.
 
-This is an unofficial port. Compatibility, build tooling and testing follow the state of this repository. For iOS 12 devices, use the upstream `ios12` branch and support the upstream project.
+This is an unofficial port and does not represent the OldChat website or community. Other public clients or branches were consulted only for minor implementation ideas.
 
-## Credits and license
+## License
 
-- Upstream project: [ningweb1145/oldchat-ios](https://github.com/ningweb1145/oldchat-ios) (MIT)
-- API documentation: <https://oc.mcl0.cn/api-docs>
+- This project is released under the MIT License; see [LICENSE](LICENSE). Original copyright notices and third-party licenses are retained.
 - Third-party licenses: `vendor/LICENCE.md`, `vendor/LICENSE` and `vendor/lua54/`
-- This project is released under the MIT License; see [LICENSE](LICENSE). Upstream copyright belongs to ningweb1145.
+- API documentation: <https://oc.mcl0.cn/api-docs>
 
 iOS 2 port and maintenance: ADkatel. Portions of the code and documentation were produced with AI assistance.

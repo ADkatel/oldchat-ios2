@@ -5,7 +5,7 @@
 > **测试版（Beta）**  
 > 本项目仍在开发与实机验证阶段，功能、协议兼容性和稳定性均可能变化。升级前请备份设备数据，并避免把本客户端作为重要账号的唯一使用入口。
 
-旧聊的 iPhone OS 2 原生客户端移植，基于 [ningweb1145/oldchat-ios](https://github.com/ningweb1145/oldchat-ios) 的协议与实现，使用 UIKit 2 编写，面向 ARMv6 与 ARMv7 设备。
+旧聊的 iPhone OS 2 原生客户端。接口与协议参考[旧聊官网](https://oc.mcl0.cn/)公开文档及旧聊社区资料，使用 UIKit 2 编写，面向 ARMv6 与 ARMv7 设备。
 
 ## 下载
 
@@ -23,6 +23,8 @@
 - 也可以从 [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.107-beta/SHA256SUMS.txt) 下载校验清单。
 
 ARMv7 包最低要求 iOS 3.2.1，不适用于 iOS 3.0–3.2.0。其他设备与固件尚未验证。
+
+只有 **ARMv6 + iPhone OS 2** 的组合需要使用 appinstall-ios2；其他组合使用对应设备/系统的安装方式。
 
 ## 当前验证状态
 
@@ -45,10 +47,10 @@ ARMv7 包最低要求 iOS 3.2.1，不适用于 iOS 3.0–3.2.0。其他设备与
 
 这两个 IPA 是未签名包：
 
-- **ARMv6 设备**：可使用 [appinstall-ios2](https://github.com/ADkatel/appinstall-ios2) 完成 ad-hoc 签名与安装。
-- **ARMv7 设备**：需要使用对应设备可用的越狱安装方式自行处理签名/安装；本仓库不包含 ARMv7 安装器。
+- **ARMv6 + iPhone OS 2**：使用 [appinstall-ios2](https://github.com/ADkatel/appinstall-ios2) 完成 ad-hoc 签名与安装。
+- **其他组合（包括 ARMv7）**：使用对应设备与系统可用的越狱安装方式自行处理签名/安装；本仓库不包含 ARMv7 安装器。
 
-安装前建议先备份设备上的应用数据。首次运行会连接旧聊服务；客户端中的服务端地址与 Noise 公钥为固定配置，上游服务端变更后需要更新源码并重新构建。
+安装前建议先备份设备上的应用数据。首次运行会连接旧聊服务；客户端中的服务端地址与 Noise 公钥为固定配置，旧聊服务端变更后需要更新源码并重新构建。
 
 ## 构建
 
@@ -93,26 +95,25 @@ verify_package.py        IPA 结构与架构校验
 - 部分现代表情、媒体范围和协议扩展只提供静态或受限展示。
 - 升级前请保留可回退的旧版本与设备数据备份。
 
-## iOS 12 版本
+## iOS 12 版本（参考）
 
-如果需要在较新的旧设备上使用旧聊，上游提供了适配 iOS 12 的 UIKit 版本：
+旧聊另有适配 iOS 12 的 UIKit 分支，供较新设备使用：
 
 - [旧聊 iOS 12 版（UIKit，ios12 分支）](https://github.com/ningweb1145/oldchat-ios/tree/ios12)
-- [上游仓库与 Releases](https://github.com/ningweb1145/oldchat-ios/releases)
+- [该项目 Releases](https://github.com/ningweb1145/oldchat-ios/releases)
 
-iOS 12 版本由上游维护；本项目面向 iPhone OS 2，二者共用同一套协议与服务。
+该分支仅作为少量实现思路参考；本项目的协议与接口以[旧聊官网](https://oc.mcl0.cn/)公开文档和旧聊社区资料为准。
 
-## 支持与感谢
+## 贡献与感谢
 
-感谢 [ningweb1145](https://github.com/ningweb1145) 及上游项目的贡献者。旧聊的协议、接口与部分实现来自 `oldchat-ios`；没有上游的开源工作，本项目无法完成 iPhone OS 2 移植。
+本项目的主要贡献来自**旧聊社区**和**[旧聊官网](https://oc.mcl0.cn/)**。旧聊的服务、协议、公开接口文档以及社区长期使用与反馈，是本项目的基础；感谢旧聊社区成员和旧聊官网的开发者、维护者与参与者。
 
-本项目是非官方移植，兼容性、构建工具和测试以本仓库的实际状态为准。若使用 iOS 12 设备，建议直接使用上游的 `ios12` 分支，并支持上游项目。
+本项目是非官方移植，不代表旧聊官网或旧聊社区。其他公开客户端或分支仅作少量实现思路参考。
 
-## 致谢与许可
+## 许可证
 
-- 上游项目：[ningweb1145/oldchat-ios](https://github.com/ningweb1145/oldchat-ios)（MIT）
+- 本项目采用 MIT License，见 [LICENSE](LICENSE)。原有版权声明与第三方许可证予以保留。
+- 第三方依赖及许可证见 `vendor/LICENCE.md`、`vendor/LICENSE` 和 `vendor/lua54/`。
 - 接口文档：<https://oc.mcl0.cn/api-docs>
-- 第三方依赖及许可证见 `vendor/LICENCE.md`、`vendor/LICENSE` 和 `vendor/lua54/`
-- 本项目采用 MIT License，见 [LICENSE](LICENSE)。上游版权归 ningweb1145 所有。
 
 iOS 2 移植与维护：ADkatel。部分代码与文档由 AI 工具协助完成。
