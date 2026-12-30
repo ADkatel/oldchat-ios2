@@ -5,7 +5,7 @@ src="$PWD"
 profile=${1:-ios2}
 case "$profile" in
     ios2) arch=armv6; minimum=2.0; sdkver=2.0; target=200; crt=crt1.o; ipa=OldChat2.ipa ;;
-    armv7) arch=armv7; minimum=3.2.1; sdkver=4.3; target=321; crt=crt1.3.1.o; ipa=OldChat2-armv7.ipa ;;
+    armv7) arch=armv7; minimum=3.0; sdkver=4.3; target=300; crt=crt1.o; ipa=OldChat2-armv7.ipa ;;
     # Keep per-device profiles for regressions against 0.4.106.
     ipad1) arch=armv7; minimum=3.2.1; sdkver=4.3; target=321; crt=crt1.3.1.o; ipa=OldChat2-ipad1-3.2.1.ipa ;;
     iphone4) arch=armv7; minimum=4.3; sdkver=4.3; target=430; crt=crt1.3.1.o; ipa=OldChat2-iphone4-4.3.ipa ;;
@@ -32,9 +32,12 @@ python3 - "$app/Info.plist" "$minimum" "$target" <<'PY'
 import plistlib,sys
 with open('Info.plist','rb') as f: meta=plistlib.load(f)
 meta['MinimumOSVersion']=sys.argv[2]
-if int(sys.argv[3])>=321:
-    # The existing hand-laid-out views need the 320-point compatibility surface.
-    meta['UIDeviceFamily']=[1]
+if int(sys.argv[3])>=300:
+    # One adaptive tablet UI. Phones keep the original portrait boot path.
+    meta['UIDeviceFamily']=[1,2]
+    meta['UISupportedInterfaceOrientations~ipad']=['UIInterfaceOrientation'+side for side in
+        ('Portrait','LandscapeLeft','LandscapeRight','PortraitUpsideDown')]
+    meta['UISupportedInterfaceOrientations']=['UIInterfaceOrientationPortrait']
     meta['UIRequiredDeviceCapabilities']=['armv7']
 with open(sys.argv[1],'wb') as f: plistlib.dump(meta,f,fmt=plistlib.FMT_XML)
 PY
@@ -53,7 +56,9 @@ libs=(-framework UIKit -framework AudioToolbox -framework MediaPlayer -framework
       -framework Foundation -framework CoreGraphics -framework Security -framework CoreFoundation
       -lz -lsqlite3 -lobjc -lSystem -lgcc_s.1)
 "$bin-ld" "${link[@]}" "${objects[@]}" main.o Wire.o HistoryStore.o "${libs[@]}" -o OldChat
-"$bin-codesign_allocate" -i OldChat -a "$arch" 8192 -o "$app/OldChat"
+# Allow page alignment plus the signed metadata on both architectures.
+slot=12288
+"$bin-codesign_allocate" -i OldChat -a "$arch" "$slot" -o "$app/OldChat"
 if [[ ${OC_CHECKS:-0} == 1 ]]; then
     clang-19 "${flags[@]}" -c "$src"/{attachment_check.m,history_store_check.m}
     "$bin-ld" "${link[@]}" "${objects[@]}" attachment_check.o Wire.o HistoryStore.o "${libs[@]}" -o attachment_check

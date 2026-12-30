@@ -3,21 +3,41 @@
 enum { VoiceRate=8000, VoiceLimit=60*VoiceRate*2 };
 typedef struct {
     AudioQueueRef queue;
-    unsigned char *samples;
+    unsigned char *samples,*spare,*complete;
+    pthread_mutex_t lock;
+    BOOL lockReady;
     UInt32 bytes,category;
     BOOL failed,activated;
     volatile int stopping;
     OSStatus status;
     int stage;
 } OCVoice;
+static BOOL voiceCancelZone(CGFloat start,CGFloat current){ return current<start-40; }
+// Exchange buffers at an exact PCM boundary. No allocation, UI, file access
+// or session restart on the AudioQueue callback thread.
+static void voiceAppend(OCVoice *v,const unsigned char *src,UInt32 length) {
+    while(length){
+        UInt32 n=MIN(length,VoiceLimit-v->bytes);
+        memcpy(v->samples+44+v->bytes,src,n);
+        v->bytes+=n;src+=n;length-=n;
+        if(v->bytes==VoiceLimit){
+            if(!v->spare){v->failed=YES;return;}
+            v->complete=v->samples;v->samples=v->spare;v->spare=NULL;v->bytes=0;
+        }
+    }
+}
 static void voiceInput(void *context,AudioQueueRef queue,AudioQueueBufferRef b,const AudioTimeStamp *stamp,UInt32 packets,const AudioStreamPacketDescription *desc) {
     OCVoice *v=context;
     if(v->stopping)return;
-    UInt32 n=MIN(b->mAudioDataByteSize,VoiceLimit-v->bytes);
-    if(n) { memcpy(v->samples+44+v->bytes,b->mAudioData,n);v->bytes+=n; }
-    if(v->bytes<VoiceLimit && !v->stopping) {
+    pthread_mutex_lock(&v->lock);
+    if(!v->stopping && !v->failed)voiceAppend(v,b->mAudioData,b->mAudioDataByteSize);
+    BOOL more=!v->failed && !v->stopping;
+    pthread_mutex_unlock(&v->lock);
+    if(more) {
         OSStatus rc=AudioQueueEnqueueBuffer(queue,b,0,NULL);
-        if(rc && !v->stopping){v->status=rc;v->stage=7;v->failed=YES;}
+        if(rc && !v->stopping){
+            pthread_mutex_lock(&v->lock);v->status=rc;v->stage=7;v->failed=YES;pthread_mutex_unlock(&v->lock);
+        }
     }
 }
 static BOOL voiceAvailable(void) {
@@ -46,6 +66,8 @@ static BOOL voiceStart(OCVoice *v) {
     AudioStreamBasicDescription f={0};f.mSampleRate=VoiceRate;f.mFormatID=kAudioFormatLinearPCM;
     f.mFormatFlags=kLinearPCMFormatFlagIsSignedInteger|kLinearPCMFormatFlagIsPacked;
     f.mBytesPerFrame=f.mBytesPerPacket=2; f.mChannelsPerFrame=f.mFramesPerPacket=1; f.mBitsPerChannel=16;
+    if(pthread_mutex_init(&v->lock,NULL))return NO;
+    v->lockReady=YES;
     v->samples=malloc(VoiceLimit+44);
     v->stage=4;if(!v->samples || (v->status=AudioQueueNewInput(&f,voiceInput,v,NULL,NULL,0,&v->queue)))return NO;
     for(int i=0;i<3;i++) {
@@ -54,7 +76,35 @@ static BOOL voiceStart(OCVoice *v) {
     }
     v->stage=6;return !(v->status=AudioQueueStart(v->queue,NULL));
 }
-static NSData *voiceStop(OCVoice *v,BOOL keep) {
+static NSData *voiceWav(unsigned char *p,UInt32 bytes) {
+    if(!p || bytes<VoiceRate*2 || bytes>VoiceLimit){free(p);return nil;}
+    // Little-endian RIFF, PCM mono. Ownership passes to NSData.
+    UInt32 size=bytes+36,rate=VoiceRate,bps=VoiceRate*2;
+    memcpy(p,"RIFF",4);memcpy(p+4,&size,4);memcpy(p+8,"WAVEfmt ",8);
+    UInt32 info=16,mono=0x00010001,align=0x00100002;
+    memcpy(p+16,&info,4);memcpy(p+20,&mono,4);memcpy(p+24,&rate,4);memcpy(p+28,&bps,4);
+    memcpy(p+32,&align,4);memcpy(p+36,"data",4);memcpy(p+40,&bytes,4);
+    return [NSData dataWithBytesNoCopy:p length:bytes+44 freeWhenDone:YES];
+}
+// Only reserve a second minute near the boundary. Ordinary short clips
+// retain the original memory budget. Read the callback's state under lock.
+static NSData *voiceDrain(OCVoice *v,BOOL hold,int *seconds,BOOL *failed){
+    pthread_mutex_lock(&v->lock);
+    unsigned char *part=hold?NULL:v->complete;
+    if(part)v->complete=NULL;
+    *seconds=v->bytes/(2*VoiceRate);
+    *failed=v->failed;
+    BOOL reserve=*seconds>=50 && !v->spare && !v->complete;
+    pthread_mutex_unlock(&v->lock);
+    if(reserve){
+        unsigned char *spare=malloc(VoiceLimit+44);
+        pthread_mutex_lock(&v->lock);
+        v->spare=spare;
+        pthread_mutex_unlock(&v->lock);
+    }
+    return part?voiceWav(part,VoiceLimit):nil;
+}
+static NSData *voiceEnd(OCVoice *v,BOOL keep,NSData **lastFull) {
     v->stopping=1;
     if(v->queue) { AudioQueueStop(v->queue,true);AudioQueueDispose(v->queue,true);v->queue=NULL; }
     if(v->activated) {
@@ -62,16 +112,16 @@ static NSData *voiceStop(OCVoice *v,BOOL keep) {
         AudioSessionSetProperty(kAudioSessionProperty_AudioCategory,sizeof v->category,&v->category);
         v->activated=NO;
     }
+    if(v->lockReady){pthread_mutex_destroy(&v->lock);v->lockReady=NO;}
+    free(v->spare);v->spare=NULL;
+    if(keep && lastFull && v->complete)*lastFull=voiceWav(v->complete,VoiceLimit);
+    else free(v->complete);
+    v->complete=NULL;
     unsigned char *p=v->samples;v->samples=NULL;
-    if(!keep || !p || v->failed || v->bytes<VoiceRate*2){ free(p);return nil; }
-    // Little-endian RIFF, PCM mono. No persistent recording is created.
-    UInt32 size=v->bytes+36,rate=VoiceRate,bps=VoiceRate*2;
-    memcpy(p,"RIFF",4);memcpy(p+4,&size,4);memcpy(p+8,"WAVEfmt ",8);
-    UInt32 info=16,mono=0x00010001,align=0x00100002;
-    memcpy(p+16,&info,4);memcpy(p+20,&mono,4);memcpy(p+24,&rate,4);memcpy(p+28,&bps,4);
-    memcpy(p+32,&align,4);memcpy(p+36,"data",4);memcpy(p+40,&v->bytes,4);
-    return [NSData dataWithBytesNoCopy:p length:v->bytes+44 freeWhenDone:YES];
+    if(!keep || v->failed){free(p);return nil;}
+    return voiceWav(p,v->bytes);
 }
+static NSData *voiceStop(OCVoice *v,BOOL keep){return voiceEnd(v,keep,NULL);}
 static UIImage *voiceGlyph(void) {
     static UIImage *glyph;if(glyph)return glyph;
     UIGraphicsBeginImageContext(CGSizeMake(20,20));CGContextRef c=UIGraphicsGetCurrentContext();

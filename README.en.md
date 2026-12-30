@@ -9,33 +9,38 @@ A native iPhone OS 2 OldChat client. Protocol and API references come from the p
 
 ## Download
 
-Current version: `0.4.107-beta`. Both packages are unsigned IPAs and require a jailbroken device with an appropriate signing/installation method.
+Current version: `0.4.117-beta`. Both packages are unsigned IPAs and require a jailbroken device with an appropriate signing/installation method.
 
 | Architecture | Devices | Minimum OS | Package |
 |---|---|---|---|
-| ARMv6 | iPhone 2G, iPhone 3G, iPod touch 1G, iPod touch 2G | iPhone OS 2.0 | [OldChat2-0.4.107-armv6-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.107-beta/OldChat2-0.4.107-armv6-beta.ipa) |
-| ARMv7 | iPhone 4 (iPhone3,1/3,2/3,3), iPad 1 (iPad1,1, compatibility mode) | iOS 3.2.1 | [OldChat2-0.4.107-armv7-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.107-beta/OldChat2-0.4.107-armv7-beta.ipa) |
+| ARMv6 | iPhone 2G, iPhone 3G, iPod touch 1G, iPod touch 2G | iPhone OS 2.0 | [OldChat2-0.4.117-armv6-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.117-beta/OldChat2-0.4.117-armv6-beta.ipa) |
+| ARMv7 | iPhone 3GS, iPhone 4, iPad 1 | iPhone OS 3.0 | [OldChat2-0.4.117-armv7-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.117-beta/OldChat2-0.4.117-armv7-beta.ipa) |
 
 Checksums:
 
-- ARMv6 SHA256: `84786618c85b80f913caf23bba3ca997a13b09b7aed93af67c8ecaec8cabb232`
-- ARMv7 SHA256: `745c7edef137afe58929d20ee22f258f36146411db27b777c5f3280a9cfa859e`
-- Or download [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.107-beta/SHA256SUMS.txt).
+- ARMv6 SHA256 `bccdbd91a9701ed2d7b2635ebbed783f05fc94ef526c83dbc206511921dc993b`
+- ARMv7 SHA256 `097adb955c267b747303fc67c721f163abd24365f28b645a5fbf235a3d521e55`
+- Or download [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.117-beta/SHA256SUMS.txt).
 
-The ARMv7 package requires iOS 3.2.1 or newer and does not target iOS 3.0–3.2.0. Other devices and firmware versions remain untested.
+The merged build launched on iPhone 3GS (3.1.3). Use it for both phones and iPads. The iPad layout uses a sidebar in landscape and a single pane in portrait.
 
 Only the **ARMv6 + iPhone OS 2** combination uses appinstall-ios2; other combinations use their device-appropriate installation method.
 
 ## Verification status
 
-- Both `0.4.107` ARMv6 and ARMv7 packages pass build and package-structure checks.
-- The ARMv6 `0.4.107` package has only been checked offline; on-device startup has not yet been confirmed.
-- The ARMv7 `0.4.107` package was installed as an in-place upgrade on iPhone 4 (iOS 4.3) and iPad 1 (iOS 3.2.1), and the installed version was read back. Startup and performance still need verification.
-- The previous `0.4.106` build was confirmed to launch on both ARMv7 devices.
+- Both packages passed build and deployment checks. Local test builds were installed over the previous version on iPhone 3G (2.2.1) and iPhone 3GS (3.1.3). Four local data files matched before and after each upgrade.
+- iPhone OS 3.0 is the ARMv7 deployment target. On-device testing on 3.0 and visual checks on iPad are still pending.
+- The 3G test suite exercised local history with gaps, account isolation, retry IDs, reversible voice cancellation and 60-second PCM segmentation. Physical microphone and live delivery tests are separate.
+
+## Changes in 0.4.117
+
+- Open cached conversations offline. Tap an unsent message’s status to retry or discard it. An interrupted send requires manual retry after relaunch. Up to 32 unsent items per account are stored locally, including copies of attachments.
+- Slide up while recording and release to cancel. Slide back to keep recording. A long recording is queued in 60-second clips. Canceling the current clip leaves previously queued clips intact.
+- Updated iPad layouts, sidebar transitions, Moments media and device-specific memory budgets.
 
 ## Features
 
-- Native UIKit 2 interface, with no SwiftUI or WebView; fixed 320 × 480 portrait layout.
+- Native UIKit 2 interface, with no SwiftUI or WebView; portrait phone layout and adaptive iPad panes.
 - Login and keychain-backed session; messages, groups, contacts, friend requests, Moments and the Discover page.
 - Text, quotes, recalls, system messages, images, static stickers, files, voice messages and limited mini-program cards.
 - Local SQLite history cache, paging, foreground synchronisation, incremental watermarks and request deduplication.
@@ -66,7 +71,7 @@ The SDKs and toolchain are not included. `build.sh` looks for the toolchain and 
 
 ```text
 bash build.sh ios2     # ARMv6, minimum iPhone OS 2.0
-bash build.sh armv7    # ARMv7, minimum iOS 3.2.1
+bash build.sh armv7    # ARMv7, minimum iPhone OS 3.0
 bash build.sh all      # build both packages
 ```
 

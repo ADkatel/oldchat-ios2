@@ -22,7 +22,7 @@ static UILabel *packetLabel(UIView *box,CGRect r,NSString *text,CGFloat font,UIC
     [self presentDetail];
     detailPage.title=OCT(@"红包详情",@"Red packet");
     detailNavigation.navigationBar.tintColor=ticketTint;
-    detailPage.navigationItem.rightBarButtonItem=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(readPacket)] autorelease];
+    detailPage.pageAction=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(readPacket)] autorelease];
     listHint(detailPage.tableView,OCT(@"正在查看红包…",@"Loading red packet…"));
     [self readPacket];
 }
@@ -67,7 +67,7 @@ static UILabel *packetLabel(UIView *box,CGRect r,NSString *text,CGFloat font,UIC
         UILabel *remaining=packetLabel(header,CGRectMake(136,end,164,22),[NSString stringWithFormat:OCT(@"剩余 %@ 旧币",@"%@ coins left"),rest],13,brown,NO);
         remaining.textAlignment=UITextAlignmentRight;
     }
-    view.tableHeaderView=header;
+    view.tableHeaderView=centeredPanel(header);
     id claims=[packet objectForKey:@"claims"];
     if([claims isKindOfClass:[NSArray class]])for(id receipt in claims){
         if(!record(receipt))continue;

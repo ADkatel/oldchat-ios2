@@ -107,3 +107,95 @@
     }
     [self section:nil];
 }
+
+- (void)showCourtTab:(UISegmentedControl *)control {
+    if(working || control.selectedSegmentIndex<0 || control.selectedSegmentIndex>2)return;
+    [self resetEntries]; loaded=NO; [tableView reloadData]; [self fetch];
+}
+- (void)renderCourtCase:(NSDictionary *)result {
+    NSDictionary *item=record([result objectForKey:@"case"]);
+    if(!item || number([item objectForKey:@"id"])!=number([context objectForKey:@"case_id"])){
+        listHint(tableView,OCT(@"无法核对案件编号",@"Case ID mismatch"));return;
+    }
+    [self section:OCT(@"案件信息",@"Case")];
+    [self fieldName:OCT(@"类别",@"Category") value:firstText(item,@"category_label category")];
+    [self fieldName:OCT(@"立案时间",@"Opened") value:serviceDate([item objectForKey:@"created_at"])];
+    [self fieldName:OCT(@"原告",@"Claimant") value:field(item,@"reporter_name")];
+    [self fieldName:OCT(@"被告",@"Respondent") value:field(item,@"defendant_name")];
+    [self fieldName:OCT(@"情况说明",@"Statement") value:field(item,@"report_reason")];
+    [self fieldName:OCT(@"答辩",@"Response") value:field(item,@"defense_reason")];
+    [self fieldName:OCT(@"参与人数",@"Jurors") value:plainValue([item objectForKey:@"total_vote_count"])];
+    if(!number([item objectForKey:@"blind"])){
+        [self fieldName:OCT(@"支持封禁",@"Ban") value:plainValue([item objectForKey:@"ban_vote_count"])];
+        [self fieldName:OCT(@"支持保留",@"Keep") value:plainValue([item objectForKey:@"keep_vote_count"])];
+    }
+    NSArray *opinions=[result objectForKey:@"final_votes"];
+    if([opinions isKindOfClass:[NSArray class]] && [opinions count]){
+        [self section:OCT(@"公开复审意见",@"Public review")];
+        for(id vote in opinions){
+            if(!record(vote))continue;
+            NSString *choice=field(vote,@"verdict");
+            NSString *decision=[choice isEqual:@"ban"]?OCT(@"封禁",@"Ban"):([choice isEqual:@"keep"]?OCT(@"保留",@"Keep"):OCT(@"复审",@"Review"));
+            NSString *note=field(vote,@"note");
+            [self fieldName:field(vote,@"reviewer_name") ?: OCT(@"审核员",@"Reviewer") value:note?[NSString stringWithFormat:@"%@ · %@",decision,note]:decision];
+        }
+    }
+    if(field(item,@"final_note") || [item objectForKey:@"closed_at"]){
+        [self section:OCT(@"结案",@"Outcome")];
+        [self fieldName:OCT(@"说明",@"Decision") value:field(item,@"final_note")];
+        [self fieldName:OCT(@"时间",@"Closed") value:serviceDate([item objectForKey:@"closed_at"])];
+    }
+}
+- (void)renderAccountList:(NSDictionary *)result {
+    BOOL court=[route isEqual:@"court"], notices=[route isEqual:@"momentInbox"], coins=[route isEqual:@"coinHistory"];
+    NSArray *items=[result objectForKey:(court || notices)?@"items":@"ledger"];
+    if(![items isKindOfClass:[NSArray class]]){
+        listHint(tableView,OCT(@"服务器没有返回列表",@"List unavailable"));return;
+    }
+    if(more && [field([entries lastObject],@"next") isEqual:@"+"])[entries removeLastObject];
+    if(!more && !court && !notices){
+        [self fieldName:coins?OCT(@"旧币余额",@"Balance"):OCT(@"当前信誉分",@"Reputation") value:plainValue([result objectForKey:coins?@"coin_balance":@"reputation_score"])];
+        [self section:OCT(@"变动记录",@"History")];
+    }
+    long long last=0;
+    for(id row in items){
+        if(!record(row))continue;
+        long long key=number([row objectForKey:@"id"]);
+        if(key>0)last=key;
+        if(court) {
+            if(key<=0)continue;
+            NSString *title=firstText(row,@"category_label category") ?: OCT(@"案件",@"Case");
+            NSString *label=[NSString stringWithFormat:@"#%lld  %@",key,title];
+            [self row:label detail:field(row,@"report_reason") ?: serviceDate([row objectForKey:@"created_at"]) to:@"courtCase" data:pair(@"case_id",sidNumber([row objectForKey:@"id"]))];
+        } else if(notices) {
+            NSDictionary *actor=record([row objectForKey:@"actor"]);
+            NSString *kind=field(row,@"kind");
+            NSString *verb=[kind isEqual:@"like"]?OCT(@"赞了动态",@"liked your post"):([kind isEqual:@"reply"]?OCT(@"回复了评论",@"replied"):OCT(@"评论了动态",@"commented"));
+            NSString *name=firstText(actor,@"nickname username") ?: OCT(@"用户",@"User");
+            NSNumber *post=sidNumber([row objectForKey:@"moment_id"]);
+            BOOL deleted=number([row objectForKey:@"moment_deleted"]) || number(post)<=0;
+            long long mid=mediaID(actor,@"avatar_media_id",@"avatar_url");
+            NSString *date=serviceDate([row objectForKey:@"created_at"] ?: [row objectForKey:@"time"]);
+            NSString *excerpt=deleted?OCT(@"动态已删除",@"Post deleted"):(firstText(row,@"snippet moment_preview") ?: OCT(@"查看动态",@"Open post"));
+            NSString *summary=date?[NSString stringWithFormat:@"%@\n%@",excerpt,date]:excerpt;
+            NSDictionary *info=[NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithBool:YES],@"notice",[NSNumber numberWithLongLong:mid],@"_avatar",post,@"moment_id",nil];
+            [self row:[NSString stringWithFormat:@"%@ · %@",name,verb] detail:summary to:deleted?nil:@"noticePost" data:info];
+        } else {
+            if(!plainValue([row objectForKey:@"delta"]))continue;
+            NSString *reason=firstText(row,@"reason_label reason") ?: OCT(@"变动",@"Change");
+            NSString *balance=firstText(row,@"balance_after after_score");
+            NSString *date=serviceDate([row objectForKey:@"created_at"]) ?: @"";
+            [self row:[NSString stringWithFormat:@"%+lld  %@",number([row objectForKey:@"delta"]),reason]
+                detail:balance?[NSString stringWithFormat:OCT(@"%@   变动后 %@",@"%@   After %@"),date,balance]:date to:nil data:nil];
+        }
+    }
+    offset+=[items count];
+    BOOL next=NO;
+    if(court)next=[result objectForKey:@"has_more"]?number([result objectForKey:@"has_more"])!=0:[items count]>=20;
+    else if((notices || coins) && [items count]){
+        long long cursor=serviceCursor(result,number(before),notices?last:0);
+        if(cursor){[before release];before=[[NSNumber alloc] initWithLongLong:cursor];next=YES;}
+    }
+    if(next && [items count])[self link:OCT(@"加载更多",@"Load more") to:@"+" data:nil];
+    if(![items count])listHint(tableView,more?OCT(@"已到末尾",@"End of list"):OCT(@"暂无记录",@"No records"));
+}

@@ -2,6 +2,56 @@
 #include "main.m"
 #undef main
 #include <assert.h>
+@interface TestOffline:OldChat
+- (void)runOffline;
+@end
+@implementation TestOffline
+- (void)runOffline {
+    NSString *dir=[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"oc-offline-%d",getpid()]];
+    NSFileManager *fm=[NSFileManager defaultManager];
+    assert(![fm fileExistsAtPath:dir]);
+    assert([fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL]);
+    cacheRoot=[dir copy];uid=712;chat=[[NSNumber alloc] initWithInt:91];token=@"test";
+    rows=[[NSMutableArray alloc] init];networkUnavailable=YES;liveTop=500;
+    NSNumber *rid=pendingID();
+    NSDictionary *entry=[NSDictionary dictionaryWithObjectsAndKeys:chat,@"chat_id",rid,@"random_id",
+        @"hello",@"body",[NSNumber numberWithInt:1],@"type",nil];
+    assert([self queueChatItem:entry]);
+    assert(![self queueChatItem:entry] && ![pendingFIFO count] && [outbox count]==1);
+    uid=713;[self loadPending];assert(![outbox count]);
+    uid=712;[self loadPending];assert([outbox count]==1 && ![pendingFIFO count]);
+    pendingChoice=[[outbox lastObject] retain];[self resolvePending:1];
+    assert([pendingFIFO count]==1 && [rid isEqual:[[pendingFIFO lastObject] objectForKey:@"random_id"]]);
+    assert(!outboxAck([NSDictionary dictionary],entry));
+    assert(!outboxAck(pair(@"message",pair(@"chat_id",[NSNumber numberWithInt:9])),entry));
+    assert(outboxAck(pair(@"seq",[NSNumber numberWithInt:33]),entry));
+    [self discardPendingFor:chat];assert(![pendingFIFO count] && ![outbox count]);
+    NSDictionary *voice=[NSDictionary dictionaryWithObjectsAndKeys:chat,@"chat_id",pendingID(),@"random_id",
+        [NSMutableData dataWithLength:16044],@"voiceData",[NSNumber numberWithInt:3],@"type",nil];
+    assert([self queueChatItem:voice]);
+    NSString *part=pendingPart(cacheRoot,[outbox lastObject],@"voiceData");
+    assert([fm fileExistsAtPath:part]);
+    [self discardPendingFor:chat];assert(![fm fileExistsAtPath:part]);
+    NSString *err=nil;
+    HistoryStore *store=[[HistoryStore alloc] initWithPath:[self historyDBPath] error:&err];
+    NSArray *items=[NSArray arrayWithObject:pair(@"seq",[NSNumber numberWithInt:14])];
+    assert([store mergeMessages:items chat:91 error:&err]);
+    [store release];
+    NSArray *args=[NSArray arrayWithObjects:[self pageCache],[NSNumber numberWithInt:0],[self historyDBPath],chat,nil];
+    busy=YES;
+    [self readHistoryWork:args];
+    assert([rows count]==1 && number([[rows lastObject] objectForKey:@"seq"])==14 && historyAnchor==0 && needsLatestCoverage);
+    [rows removeAllObjects];
+    store=[[HistoryStore alloc] initWithPath:[self historyDBPath] error:&err];
+    assert([store storePage:items chat:91 direction:@"before" anchor:0 hasMore:NO error:&err]);[store release];
+    networkUnavailable=NO;
+    [self readHistoryWork:args];
+    assert([rows count]==1 && historyAnchor==14 && needsLatestCoverage);
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    [fm removeItemAtPath:dir error:NULL];
+    puts("offline cache: sparse + stale during request, outbox isolation, retry ID, audio cleanup PASS");
+}
+@end
 @interface TestTitles : OldChat
 - (void)runTitles;
 @end
@@ -159,7 +209,15 @@ static void settingsTests(void) {
 int main() {
  setbuf(stdout,NULL);
  NSAutoreleasePool *pool=[[NSAutoreleasePool alloc]init];
+ // This tool has no UIApplication delegate. Supply the same budgets as
+ // applicationDidFinishLaunching before any message or feed measurements.
+ devicePolicy=OCPolicyForMachine(OC_TARGET==200?@"iPhone1,2":@"iPhone2,1",
+      OC_TARGET==200?128:256,OC_MODERN_SDK,NO);
+ assert(devicePolicy.measurements && devicePolicy.read.feedModels);
  settingsTests();
+ TestOffline *offline=[[TestOffline alloc] init];[offline runOffline];[offline release];
+ assert([navigationName(@"X\u202e\u200dY") isEqual:@"XY"]);
+ assert([navigationName(@"X😀") length]>1);
  assert(tapStyle(YES)==UITableViewCellSelectionStyleGray && tapStyle(NO)==UITableViewCellSelectionStyleNone);
  OCFoilGrid g={0};
  assert(!advanceFoil(&g,CGPointMake(12,12)) && !advanceFoil(&g,CGPointMake(14,18)) && !g.started && !g.exposed);
@@ -257,5 +315,18 @@ int main() {
  }
  }
  v.stopping=1;voiceInput(&v,NULL,NULL,NULL,0,NULL);assert(!v.failed);
- puts("Voice short/1s/60s/cancel OK");[pool drain];return 0;
+ assert(voiceCancelZone(100,55) && !voiceCancelZone(100,85));
+ OCVoice continuous={0};
+ assert(!pthread_mutex_init(&continuous.lock,NULL));continuous.lockReady=YES;
+ continuous.samples=calloc(1,VoiceLimit+44);continuous.bytes=VoiceLimit-4;
+ int seconds=0;BOOL failed=NO;
+ assert(!voiceDrain(&continuous,NO,&seconds,&failed) && continuous.spare);
+ unsigned char pcm[16004];memset(pcm,42,sizeof pcm);
+ voiceAppend(&continuous,pcm,sizeof pcm);
+ assert(continuous.bytes==16000 && !voiceDrain(&continuous,YES,&seconds,&failed));
+ NSData *part=voiceDrain(&continuous,NO,&seconds,&failed);
+ assert([part length]==VoiceLimit+44 && ((const unsigned char *)[part bytes])[VoiceLimit+43]==42);
+ NSData *tail=voiceEnd(&continuous,YES,NULL);
+ assert([tail length]==16044 && ((const unsigned char *)[tail bytes])[44]==42);
+ puts("Voice short/1s/60s/cancel + reversible drag + exact split OK");[pool drain];return 0;
 }

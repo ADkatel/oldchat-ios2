@@ -1,6 +1,7 @@
 """Verify package layout, linked CPU and deployment metadata before distribution.
-This inspects the unsigned single-slice IPA. It is not an installation/signature test.
+Checks linker output or the local application identity. Does not test OS acceptance.
 """
+import hashlib
 import pathlib
 import plistlib
 import struct
@@ -8,7 +9,7 @@ import sys
 import zipfile
 
 PROFILES = {"ios2": (6, "2.0", "2.0"), "ipad1": (9, "3.2.1", "4.3"),
-            "armv7": (9, "3.2.1", "4.3"),
+            "armv7": (9, "3.0", "4.3"),
             "iphone4": (9, "4.3", "4.3")}
 ROOT = "Payload/OldChat.app/"
 
@@ -23,7 +24,31 @@ def version(text):
     return a << 16 | b << 8 | c
 
 
-def check(profile, path):
+def check_local_identity(code, envelope, info, bundle):
+    magic, total, count = struct.unpack_from(">3I", envelope)
+    require(magic == 0xfade0cc0 and total <= len(envelope) and count == 3, "signature header")
+    blobs = {}
+    for index in range(count):
+        which, pos = struct.unpack_from(">II", envelope, 12+8*index)
+        kind, size = struct.unpack_from(">II", envelope, pos)
+        require(size >= 8 and pos + size <= total and
+                {0: 0xfade0c02, 2: 0xfade0c01, 5: 0xfade7171}.get(which) == kind, "signature structure")
+        blobs[which] = envelope[pos:pos+size]
+    require(plistlib.loads(blobs[5][8:]) == {"application-identifier": bundle}, "unexpected entitlement")
+    directory = blobs[0]
+    start, ident, special, pages, limit = struct.unpack_from(">5I", directory, 16)
+    require(limit == len(code) and special == 5 and pages == (limit+4095)//4096, "code directory size")
+    require(directory[ident:].split(b'\0', 1)[0] == bundle.encode(), "executable identity")
+    for slot, data in [(1, info), (2, blobs[2]), (5, blobs[5])]:
+        pos = start - 20*slot
+        require(directory[pos:pos+20] == hashlib.sha1(data).digest(), "metadata seal")
+    for index in range(pages):
+        pos = start + 20*index
+        require(directory[pos:pos+20] == hashlib.sha1(code[4096*index:4096*(index+1)]).digest(), "code seal")
+    print("PASS local application identity", bundle, pages, "pages")
+
+
+def check(profile, path, *, require_identity=False):
     subtype, minimum, sdk = PROFILES[profile]
     with zipfile.ZipFile(path) as z:
         files = z.namelist()
@@ -33,10 +58,21 @@ def check(profile, path):
                     (name == ROOT or '/' not in name[len(ROOT):]) and
                     (name == ROOT or name.endswith(('.png', '/Info.plist', '/OldChat')))),
                     "unexpected package path " + name)
-        meta = plistlib.loads(z.read(ROOT + "Info.plist"))
+        info = z.read(ROOT + "Info.plist")
+        meta = plistlib.loads(info)
         require(meta.get("CFBundleIdentifier") == "local.adkatel.oldchat2", "bundle ID")
         require(meta.get("MinimumOSVersion") == minimum, "plist deployment target")
-        require(meta.get("UIDeviceFamily", [1]) == [1], "expected phone layout")
+        family = meta.get("UIDeviceFamily", [1])
+        require(family in ([1], [1, 2]), "unknown device families")
+        if subtype == 6:
+            require(family == [1], "legacy phone layout")
+        elif version(meta["CFBundleVersion"]) >= version("0.4.108"):
+            require(family == [1, 2], "expected iPad and phone support")
+        if subtype == 9 and version(meta["CFBundleVersion"]) >= version("0.4.109"):
+            require(set(meta["UISupportedInterfaceOrientations~ipad"]) ==
+                    {"UIInterfaceOrientation"+s for s in ("Portrait", "PortraitUpsideDown",
+                                                         "LandscapeLeft", "LandscapeRight")}, "iPad rotation")
+            require(meta["UISupportedInterfaceOrientations"] == ["UIInterfaceOrientationPortrait"], "phone rotation")
         require((subtype == 9) == ("armv7" in meta.get("UIRequiredDeviceCapabilities", [])), "capability")
         for name in ("Icon.png", "MiniSeal.png", "VideoPlay.png", "PacketHeader.png"):
             require(z.read(ROOT + name).startswith(b"\x89PNG\r\n\x1a\n"), name)
@@ -58,7 +94,14 @@ def check(profile, path):
         pos += length
     require(pos == 28 + size, "load command size")
     require(target == (version(minimum), version(sdk)), "linked min/sdk " + repr(target))
-    require(slot and sum(slot) <= len(binary) and slot[1] >= 8192, "signature allocation")
+    require(slot and sum(slot) <= len(binary) and slot[1] > 0, "signature allocation")
+    offset, length = slot
+    envelope = binary[offset:offset+length]
+    if any(envelope):
+        check_local_identity(binary[:offset], envelope, info, meta["CFBundleIdentifier"])
+    else:
+        require(not require_identity, "ARMv7 test package is missing its app identity. Run prepare_armv7.py.")
+        require(length >= 8192, "reserved signature space")
     print("PASS", profile, meta["CFBundleVersion"], "min", minimum, "sdk", sdk,
           "ARMv7" if subtype == 9 else "ARMv6", pathlib.Path(path).name)
 

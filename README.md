@@ -9,33 +9,38 @@
 
 ## 下载
 
-当前版本：`0.4.107-beta`。两个包均为未签名 IPA，需要越狱设备及对应的签名/安装方式。
+当前版本：`0.4.117-beta`。两个包均为未签名 IPA，需要越狱设备及对应的签名/安装方式。
 
 | 架构 | 适用设备 | 最低系统 | 安装包 |
 |---|---|---|---|
-| ARMv6 | iPhone 2G、iPhone 3G、iPod touch 1G、iPod touch 2G | iPhone OS 2.0 | [OldChat2-0.4.107-armv6-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.107-beta/OldChat2-0.4.107-armv6-beta.ipa) |
-| ARMv7 | iPhone 4（iPhone3,1/3,2/3,3）、iPad 1（iPad1,1，兼容模式） | iOS 3.2.1 | [OldChat2-0.4.107-armv7-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.107-beta/OldChat2-0.4.107-armv7-beta.ipa) |
+| ARMv6 | iPhone 2G、iPhone 3G、iPod touch 1G、iPod touch 2G | iPhone OS 2.0 | [OldChat2-0.4.117-armv6-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.117-beta/OldChat2-0.4.117-armv6-beta.ipa) |
+| ARMv7 | iPhone 3GS, iPhone 4, iPad 1 | iPhone OS 3.0 | [OldChat2-0.4.117-armv7-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.117-beta/OldChat2-0.4.117-armv7-beta.ipa) |
 
 校验：
 
-- ARMv6 SHA256：`84786618c85b80f913caf23bba3ca997a13b09b7aed93af67c8ecaec8cabb232`
-- ARMv7 SHA256：`745c7edef137afe58929d20ee22f258f36146411db27b777c5f3280a9cfa859e`
-- 也可以从 [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.107-beta/SHA256SUMS.txt) 下载校验清单。
+- ARMv6 SHA256 `bccdbd91a9701ed2d7b2635ebbed783f05fc94ef526c83dbc206511921dc993b`
+- ARMv7 SHA256 `097adb955c267b747303fc67c721f163abd24365f28b645a5fbf235a3d521e55`
+- 也可以从 [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.117-beta/SHA256SUMS.txt) 下载校验清单。
 
-ARMv7 包最低要求 iOS 3.2.1，不适用于 iOS 3.0–3.2.0。其他设备与固件尚未验证。
+iPhone 3GS（3.1.3）已确认能启动合并包。3GS 和 iPad 共用 ARMv7 包。iPad 横屏使用分栏，竖屏使用单栏。
 
 只有 **ARMv6 + iPhone OS 2** 的组合需要使用 appinstall-ios2；其他组合使用对应设备/系统的安装方式。
 
 ## 当前验证状态
 
-- `0.4.107` 的 ARMv6 与 ARMv7 包均已通过构建与包结构检查。
-- ARMv6 的 `0.4.107` 仅完成离线检查，尚未完成真机启动确认。
-- ARMv7 的 `0.4.107` 已在 iPhone 4（iOS 4.3）与 iPad 1（iOS 3.2.1）上完成覆盖安装和版本回读；新版启动与性能仍需继续验证。
-- 上一版 `0.4.106` 曾在这两台 ARMv7 设备上确认可正常启动。
+- 两个包已通过构建与部署目标检查。本地测试包已原位升级至 iPhone 3G（2.2.1）和 iPhone 3GS（3.1.3），每台设备抽查的四份数据均保持一致。
+- iPhone OS 3.0 是 ARMv7 的构建下限，3.0 真机和本版 iPad 动画仍待验证。
+- 3G 独立测试覆盖离线历史缺口、账号隔离、重发编号、上滑后滑回及 60 秒音频分段。实际麦克风录音和跨设备送达需另测。
+
+## 0.4.117 更新
+
+- 离线时优先显示本机已有记录。点未发送气泡下方的状态可重发或删除。重启后需手动重试。每个账号最多保留 32 条待发消息，附件副本也保存在设备上。
+- 按住录音，上滑松开取消，滑回继续。长语音每 60 秒分段发送，取消当前段不会撤回之前已排队的分段。
+- 更新 iPad 分栏和侧栏动画、朋友圈媒体处理与按设备分级的内存预算。
 
 ## 功能范围
 
-- UIKit 2 原生界面，不使用 SwiftUI 或 WebView；固定 320 × 480 竖屏布局。
+- UIKit 2 原生界面，不使用 SwiftUI 或 WebView；手机使用竖屏，iPad 支持横竖屏。
 - 登录与钥匙串会话；消息、群聊、联系人、好友申请、朋友圈与发现页。
 - 文本、引用、撤回、系统消息、图片、静态表情、文件、语音和部分小程序卡片的展示与受限交互。
 - 本地 SQLite 历史缓存、分页与前台同步；服务器请求带增量水位与去重。
@@ -66,7 +71,7 @@ SDK 与工具链不包含在本仓库中。`build.sh` 默认从 `~/ios2` 查找�
 
 ```text
 bash build.sh ios2     # ARMv6，最低 iPhone OS 2.0
-bash build.sh armv7    # ARMv7，最低 iOS 3.2.1
+bash build.sh armv7    # ARMv7，最低 iPhone OS 3.0
 bash build.sh all      # 依次构建两个包
 ```
 

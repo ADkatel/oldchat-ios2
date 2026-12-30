@@ -174,9 +174,11 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     Wire *serviceWire;
     NSNumber *pendingFriend,*miniAccount;
     NSDictionary *miniInfo,*heldMini;
-    UISegmentedControl *miniTabs,*marketSort;
+    UISegmentedControl *miniTabs,*marketSort,*courtTabs;
     BOOL themeHub,marketHot;
     UIActionSheet *miniSheet;
+    UITouch *miniOutside;
+    BOOL miniClosing,reportedInbox;
     UISegmentedControl *fileKind,*fileOrder;
     UISwitch *hideExpired;
     NSMutableDictionary *fileIndex;
@@ -192,6 +194,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
 }
 - (id)initFor:(id<ServiceHost>)host route:(NSString *)name data:(NSDictionary *)data title:(NSString *)title;
 - (void)fetch;
+- (BOOL)canRefreshInbox;
 - (void)configure;
 - (void)miniTouch:(UITouch *)touch;
 - (BOOL)isEmojiPlaza;
@@ -201,6 +204,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
 @end
 
 @implementation OCServicePage
+- (BOOL)canRefreshInbox {return [route isEqual:@"momentInbox"] && !working;}
 - (id)initFor:(id<ServiceHost>)host route:(NSString *)name data:(NSDictionary *)data title:(NSString *)title {
     if((self=[super init])) {
         miniAccount=[[host serviceAccountID] retain]; owner=host; route=[name copy]; context=[data copy]; ticket=[[host serviceToken] copy];
@@ -268,7 +272,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     [c removeTarget:owner action:selector forControlEvents:UIControlEventValueChanged];
     [c addTarget:self action:selector forControlEvents:UIControlEventValueChanged];
     UIView *footer=[[[UIView alloc] initWithFrame:CGRectMake(0,0,320,68)] autorelease];
-    c.frame=CGRectMake(13,9,294,42); [footer addSubview:c]; self.tableView.tableFooterView=footer;
+    c.frame=CGRectMake(13,9,294,42); [footer addSubview:c]; self.tableView.tableFooterView=centeredPanel(footer);
     return c;
 }
 - (void)form:(NSString *)method params:(NSDictionary *)params button:(NSString *)button destructive:(BOOL)red {
@@ -306,7 +310,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     [self configure];
 
     self.tableView.dataSource=self; self.tableView.delegate=self;
-    if(y>10) { panel.frame=CGRectMake(0,0,320,y); self.tableView.tableHeaderView=panel; }
+    if(y>10) { panel.frame=CGRectMake(0,0,320,y); self.tableView.tableHeaderView=centeredPanel(panel); }
     [self.tableView reloadData];
     if(readMethod) {
         spinner=[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhite];
@@ -338,7 +342,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
 - (void)emojiButtons {
     BOOL local=emojiTabs.selectedSegmentIndex==1;
     if(!local && working)return;
-    self.navigationItem.rightBarButtonItem=[[[UIBarButtonItem alloc] initWithTitle:local?OCT(@"批量添加",@"Add Photos"):OCT(@"投稿",@"Publish") style:UIBarButtonItemStyleBordered target:self action:@selector(emojiAction)] autorelease];
+    self.pageAction=[[[UIBarButtonItem alloc] initWithTitle:local?OCT(@"批量添加",@"Add Photos"):OCT(@"投稿",@"Publish") style:UIBarButtonItemStyleBordered target:self action:@selector(emojiAction)] autorelease];
 }
 - (void)emojiAction {
     BOOL local=emojiTabs.selectedSegmentIndex==1;
@@ -357,7 +361,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     favoritesView.hidden=!local;
     tableView.hidden=local;topStrip.hidden=local;
     [owner showPlazaFavorites:local?favoritesView:nil];
-    if(!local && working) self.navigationItem.rightBarButtonItem=[[[UIBarButtonItem alloc] initWithCustomView:spinner] autorelease];
+    if(!local && working) self.pageAction=[[[UIBarButtonItem alloc] initWithCustomView:spinner] autorelease];
     else [self emojiButtons];
 }
 - (BOOL)isEmojiPlaza { return [route isEqual:@"plaza"]; }
@@ -401,10 +405,10 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     if([[@"mp4 mov m4v mp3 m4a aac wav" componentsSeparatedByString:@" "] containsObject:ext]) {
         [owner finishService:@"!localMovie" result:file params:nil]; return;
     }
-    UIViewController *page=[[[UIViewController alloc] init] autorelease];
+    UIViewController *page=[[[OCContentPage alloc] init] autorelease];
     page.title=field(file,@"name");
     CGRect area=CGRectMake(0,0,320,416);
-    UIImage *pic=safeImageFile(path)?[UIImage imageWithContentsOfFile:path]:nil;
+    UIImage *pic=previewPicture(path);
     if(pic) {
         UIImageView *v=[[[UIImageView alloc] initWithFrame:area] autorelease]; v.backgroundColor=[UIColor blackColor];
         v.contentMode=UIViewContentModeScaleAspectFit; v.image=pic; page.view=v;
@@ -421,7 +425,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
 }
 - (void)miniHome {
     [self resetEntries]; loaded=YES;
-    self.navigationItem.rightBarButtonItem=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(miniImportPage)] autorelease];
+    self.pageAction=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(miniImportPage)] autorelease];
 
     NSString *dir=miniFolder(miniAccount);
     for(NSString *file in [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:NULL] sortedArrayUsingSelector:@selector(compare:)]) {
@@ -467,7 +471,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     if(cached && ![term length]){
         [query release];query=[term copy];offset=0;more=NO;
         [self render:cached];[tableView reloadData];
-        self.navigationItem.rightBarButtonItem=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(fetch)] autorelease];
+        self.pageAction=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(fetch)] autorelease];
     }else{[tableView reloadData];[self fetch];}
     tableView.contentOffset=CGPointZero;
 }
@@ -484,6 +488,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     [strip addSubview:bar];
     marketSort=[[[UISegmentedControl alloc] initWithItems:[NSArray arrayWithObjects:OCT(@"最新",@"Latest"),OCT(@"最热",@"Popular"),nil]] autorelease];
     marketSort.segmentedControlStyle=UISegmentedControlStyleBar;
+    marketSort.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin|UIViewAutoresizingFlexibleRightMargin;
     marketSort.frame=CGRectMake(7,45,306,30);marketSort.selectedSegmentIndex=marketHot?1:0;
     [marketSort addTarget:self action:@selector(sortMarket:) forControlEvents:UIControlEventValueChanged];
     [strip addSubview:marketSort];[self setTopStrip:strip];
@@ -493,7 +498,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     [self resign];[self resetEntries];[route release];
     route=themeHub?(miniTabs.selectedSegmentIndex?@"themes":@"myThemes"):(miniTabs.selectedSegmentIndex?@"apps":@"miniHub");
     loaded=NO;more=NO;miniFinger=nil;miniConsumed=NO;
-    self.navigationItem.rightBarButtonItem=nil;tableView.tableHeaderView=nil;tableView.tableFooterView=nil;
+    self.pageAction=nil;tableView.tableHeaderView=nil;tableView.tableFooterView=nil;
     if(miniTabs.selectedSegmentIndex){
         readMethod=themeHub?@"theme.market":@"miniapp.store";
         [self marketControls];[self showMarketPage];
@@ -512,10 +517,8 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
 - (void)miniTouch:(UITouch *)t {
     if(!miniTabs || working || ![route isEqual:@"miniHub"])return;
     if(miniSheet) {
-        if(t && t.phase==UITouchPhaseBegan) {
-            UIView *v=t.view; while(v && v!=miniSheet)v=v.superview;
-            if(!v || t.view==miniSheet)[miniSheet dismissWithClickedButtonIndex:miniSheet.cancelButtonIndex animated:ocMotion];
-        }
+        if(!miniClosing && OCOutsideTap(miniSheet,t,&miniOutside))
+            [self performSelector:@selector(cancelMiniSheet:) withObject:miniSheet afterDelay:0];
         return;
     }
     if(!t){miniFinger=nil;return;}
@@ -536,12 +539,19 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     miniConsumed=YES; finishTap(tableView,p,NO);
     [heldMini release];heldMini=[[e objectForKey:@"data"] retain];
     miniSheet=[[UIActionSheet alloc] initWithTitle:field(e,@"name") delegate:self cancelButtonTitle:OCT(@"取消",@"Cancel") destructiveButtonTitle:OCT(@"卸载",@"Uninstall") otherButtonTitles:OCT(@"打开",@"Open"),OCT(@"导出 .cip",@"Export .cip"),OCT(@"上传到商店",@"Publish to store"),number([heldMini objectForKey:@"id"])>0?OCT(@"分享给朋友",@"Share"):nil,nil];
+    miniOutside=nil;miniClosing=NO;
     [miniSheet showInView:self.view];
+}
+- (void)cancelMiniSheet:(UIActionSheet *)sheet {
+    if(sheet==miniSheet && !miniClosing)OCCancelVisibleSheet(sheet);
+}
+- (void)actionSheet:(UIActionSheet *)sheet willDismissWithButtonIndex:(NSInteger)i {
+    if(sheet==miniSheet)miniClosing=YES;
 }
 - (void)actionSheet:(UIActionSheet *)sheet didDismissWithButtonIndex:(NSInteger)i {
     if(sheet!=miniSheet)return;
-    miniSheet=nil; [sheet autorelease];
-    if(i<0 || i==sheet.cancelButtonIndex || i>4 || ![self currentAccount])return;
+    miniOutside=nil;miniSheet=nil; [sheet autorelease];
+    if(!OCSheetChoice(i,sheet.numberOfButtons,sheet.cancelButtonIndex) || i>4 || ![self currentAccount])return;
     if(i==4){[owner finishService:@"!shareMini" result:heldMini params:nil];return;}
     NSNumber *ident=[heldMini objectForKey:@"id"];
     if(i==1 || i==2) { [self perform:i==1?@"!miniRead":@"!miniExport" params:pair(@"id",ident)];return; }
@@ -682,8 +692,8 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     } else if([route isEqual:@"security"]) {
         [self section:OCT(@"账号状态",@"Account status")];
         id reputation=[person objectForKey:@"reputation_score"] ?: [info objectForKey:@"reputation_score"];
+        [self row:OCT(@"信誉分",@"Reputation") detail:plainValue(reputation) ?: OCT(@"查看变动记录",@"View history") to:@"scoreHistory" data:nil];
         if(plainValue(reputation)){
-            [self row:OCT(@"信誉分",@"Reputation") detail:plainValue(reputation) to:nil data:nil];
             long long delta=number([info objectForKey:@"score_delta"]);
             if(delta)[self row:OCT(@"最近一次变动（本机）",@"Last change on this device") detail:[NSString stringWithFormat:@"%+lld",delta] to:nil data:nil];
         }
@@ -754,23 +764,17 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
         [self form:add?@"blocks.add":@"blocks.remove" params:context button:add?OCT(@"加入黑名单",@"Block"):OCT(@"移出黑名单",@"Unblock") destructive:add];
     } else if([route isEqual:@"workbench"]) {
         readMethod=@"report.stats";
-        [self section:OCT(@"举报处理",@"Reports")];
-        [self link:OCT(@"待认领举报",@"Open reports") to:@"queue" data:pair(@"scope",@"open")];
-        [self link:OCT(@"我的认领",@"My cases") to:@"queue" data:pair(@"scope",@"mine")];
-        [self link:OCT(@"已处理举报",@"Resolved reports") to:@"queue" data:pair(@"scope",@"handled")];
-        [self section:OCT(@"复审",@"Review")];
-        [self link:OCT(@"待复审",@"Awaiting review") to:@"audit" data:pair(@"scope",@"pending")];
-        [self link:OCT(@"已复审",@"Reviewed") to:@"audit" data:pair(@"scope",@"done")];
-        [self section:OCT(@"申诉",@"Appeals")];
-        [self link:OCT(@"待处理申诉",@"Pending appeals") to:@"appeals" data:pair(@"status",@"pending")];
-        [self link:OCT(@"全部申诉",@"All appeals") to:@"appeals" data:pair(@"status",@"")];
-        [self section:OCT(@"客户端上架",@"Client review")];
-        [self link:OCT(@"客户端待审核",@"Pending clients") to:@"clients" data:pair(@"status",@"pending")];
-        [self link:OCT(@"已上架客户端",@"Listed clients") to:@"clients" data:pair(@"status",@"approved")];
-        [self link:OCT(@"已驳回客户端",@"Rejected clients") to:@"clients" data:pair(@"status",@"rejected")];
-        [self section:@""];
-        [self link:OCT(@"操作日志",@"Activity log") to:@"logs" data:nil];
-    }
+    } else if([route isEqual:@"court"]){
+        readMethod=@"court.cases";
+        courtTabs=[[[UISegmentedControl alloc] initWithItems:[NSArray arrayWithObjects:OCT(@"公审",@"Open"),OCT(@"待复审",@"Review"),OCT(@"已结案",@"Closed"),nil]] autorelease];
+        courtTabs.segmentedControlStyle=UISegmentedControlStyleBar;
+        courtTabs.frame=CGRectMake(0,0,170,30);courtTabs.selectedSegmentIndex=0;
+        [courtTabs addTarget:self action:@selector(showCourtTab:) forControlEvents:UIControlEventValueChanged];
+        self.navigationItem.titleView=courtTabs;
+    } else if([route isEqual:@"courtCase"])readMethod=@"court.detail";
+    else if([route isEqual:@"coinHistory"])readMethod=@"me.coinLedger";
+    else if([route isEqual:@"scoreHistory"])readMethod=@"me.reputation";
+    else if([route isEqual:@"momentInbox"])readMethod=@"moments.notifications";
     else if([route isEqual:@"queue"]) readMethod=@"report.queue";
     else if([route isEqual:@"logs"]) readMethod=@"report.logs";
     else if([route isEqual:@"audit"]) readMethod=@"report.audit.queue";
@@ -819,6 +823,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
         [names addObject:OCT(@"入群申请",@"Join requests")];
         requestTabs=[[UISegmentedControl alloc] initWithItems:names];
         requestTabs.segmentedControlStyle=UISegmentedControlStyleBar;
+        requestTabs.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin|UIViewAutoresizingFlexibleRightMargin;
         requestTabs.frame=CGRectMake(6,6,308,32);requestTabs.selectedSegmentIndex=0;
         [requestTabs addTarget:self action:@selector(switchInbox) forControlEvents:UIControlEventValueChanged];
         [strip addSubview:requestTabs];[self setTopStrip:strip];
@@ -882,6 +887,8 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
         listHint(tableView,nil);
     }
     loaded=YES;
+    if([route isEqual:@"courtCase"]){[self renderCourtCase:result];return;}
+    if(courtTabs || [route isEqual:@"momentInbox"] || [route isEqual:@"coinHistory"] || [route isEqual:@"scoreHistory"]){[self renderAccountList:result];return;}
     if(fileIndex){[self indexFiles:result];return;}
     if([route isEqual:@"app"]) {
         NSDictionary *item=record([result objectForKey:@"item"]) ?: result;
@@ -1027,6 +1034,17 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     if(!cached && !working)[self fetch];
 }
 - (void)loadList {
+    if(courtTabs){
+        NSInteger selected=courtTabs.selectedSegmentIndex;
+        courtTabs.enabled=NO;
+        [self perform:readMethod params:[NSDictionary dictionaryWithObjectsAndKeys:selected==0?@"open":(selected==1?@"pending_review":@"closed"),@"status",[NSNumber numberWithInteger:offset],@"offset",[NSNumber numberWithInt:20],@"limit",nil]];
+        return;
+    }
+    if([route isEqual:@"momentInbox"] || [route isEqual:@"coinHistory"] || [route isEqual:@"scoreHistory"]){
+        NSMutableDictionary *params=[NSMutableDictionary dictionaryWithObject:[NSNumber numberWithInt:30] forKey:@"limit"];
+        if(before)[params setObject:before forKey:@"before_id"];
+        [self perform:readMethod params:params];return;
+    }
     if(emojiTabs){[self perform:readMethod params:pair(@"q",query ?: @"")];return;}
     NSMutableDictionary *p=[NSMutableDictionary dictionaryWithDictionary:context ?: [NSDictionary dictionary]];
     if([readMethod hasSuffix:@".queue"] || search) {
@@ -1098,7 +1116,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     if(requestTabs && ![method isEqual:readMethod])requestTabs.enabled=NO;
     if(!spinner) spinner=[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhite];
     [spinner startAnimating];
-    self.navigationItem.rightBarButtonItem=[[[UIBarButtonItem alloc] initWithCustomView:spinner] autorelease];
+    self.pageAction=[[[UIBarButtonItem alloc] initWithCustomView:spinner] autorelease];
     submit.enabled=NO;
     if(![method isEqual:readMethod] && ![method isEqual:@"auth.sendEmailCode"]) {
         self.navigationItem.hidesBackButton=YES; self.navigationItem.leftBarButtonItem.enabled=NO;
@@ -1224,17 +1242,19 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
             [[diag stringByAppendingString:record(result)?@" installed":@" failed"] writeToFile:[OCDataRoot() stringByAppendingPathComponent:@"tmp/mini-health.txt"] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         }
     } @catch(NSException *e) { result=[e reason] ?: OCT(@"请求失败",@"Request failed"); }
-    NSDictionary *safe=([method isEqual:@"users.updateProfile"] || [method hasPrefix:@"chats."] || [method isEqual:@"user.update_profile"])?params:[NSDictionary dictionary];
+    NSDictionary *safe=([method isEqual:@"moments.get"] || [method isEqual:@"users.updateProfile"] || [method hasPrefix:@"chats."] || [method isEqual:@"user.update_profile"])?params:[NSDictionary dictionary];
     [self performSelectorOnMainThread:@selector(receive:) withObject:[NSArray arrayWithObjects:method,result ?: OCT(@"服务器未返回结果",@"No response"),safe,nil] waitUntilDone:YES];
     [pool drain];
 }
 - (void)receive:(NSArray *)envelope {
+    courtTabs.enabled=YES;
     NSString *method=[envelope objectAtIndex:0]; id result=[envelope objectAtIndex:1];
     working=NO;
     if(![self currentAccount] || !self.navigationController)return;
     submit.enabled=YES;
     [spinner stopAnimating]; self.navigationItem.hidesBackButton=NO; self.navigationItem.leftBarButtonItem.enabled=YES;
-    self.navigationItem.rightBarButtonItem=readMethod?[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(fetch)] autorelease]:nil;
+    BOOL customAction=emojiTabs || fileIndex || (miniTabs && miniTabs.selectedSegmentIndex==0 && [route isEqual:@"miniHub"]);
+    if(!customAction)self.pageAction=readMethod?[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(fetch)] autorelease]:nil;
     if(emojiTabs){
         emojiTabs.enabled=YES;[self emojiButtons];
         if([method isEqual:@"emoji.publish"] && record(result)){
@@ -1242,7 +1262,7 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
             return;
         }
     }
-    if(fileIndex) self.navigationItem.rightBarButtonItem=[[[UIBarButtonItem alloc] initWithTitle:OCT(@"上传",@"Upload") style:UIBarButtonItemStyleBordered target:self action:@selector(uploadFile)] autorelease];
+    if(fileIndex) self.pageAction=[[[UIBarButtonItem alloc] initWithTitle:OCT(@"上传",@"Upload") style:UIBarButtonItemStyleBordered target:self action:@selector(uploadFile)] autorelease];
     if(requestTabs){
         requestTabs.enabled=YES;
         if([method isEqual:@"friends.requests"] || [method isEqual:@"chats.invites.list"] || [method isEqual:@"!joinInbox"]){
@@ -1292,6 +1312,15 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
         if(!offline && self.navigationController.topViewController==self) [owner notify:OCT(@"操作未完成",@"Action incomplete") message:result];
         return;
     }
+    if([method isEqual:@"moments.notifications"] && !reportedInbox && !before &&
+       self.navigationController.topViewController==self && [[result objectForKey:@"items"] isKindOfClass:[NSArray class]]){
+        reportedInbox=YES;[owner finishService:@"!inboxVisible" result:nil params:nil];
+    }
+    if([method isEqual:@"moments.get"] && [route isEqual:@"momentInbox"]){
+        if(self.navigationController.topViewController==self)
+            [owner finishService:@"!notificationDetail" result:result params:[envelope objectAtIndex:2]];
+        return;
+    }
     if([method isEqual:@"theme.download"]){
         NSMutableDictionary *palette=[NSMutableDictionary dictionaryWithDictionary:result];
         NSString *key=[[context objectForKey:@"id"] description];
@@ -1304,6 +1333,28 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
     }
     if([method isEqual:@"report.stats"]){
         NSDictionary *stats=record([result objectForKey:@"stats"]) ?: result;
+        [self resetEntries];
+        [self section:OCT(@"举报处理",@"Reports")];
+        [self link:OCT(@"待认领举报",@"Open reports") to:@"queue" data:pair(@"scope",@"open")];
+        [self link:OCT(@"我的认领",@"My cases") to:@"queue" data:pair(@"scope",@"mine")];
+        [self link:OCT(@"已处理举报",@"Resolved reports") to:@"queue" data:pair(@"scope",@"handled")];
+        if(reportAccess(result,@"is_super_auditor")) {
+        [self section:OCT(@"复审",@"Review")];
+        [self link:OCT(@"待复审",@"Awaiting review") to:@"audit" data:pair(@"scope",@"pending")];
+        [self link:OCT(@"已复审",@"Reviewed") to:@"audit" data:pair(@"scope",@"done")];
+        }
+        if(reportAccess(result,@"can_review_appeals")){
+        [self section:OCT(@"申诉",@"Appeals")];
+        [self link:OCT(@"待处理申诉",@"Pending appeals") to:@"appeals" data:pair(@"status",@"pending")];
+        [self link:OCT(@"全部申诉",@"All appeals") to:@"appeals" data:pair(@"status",@"")];
+        }
+        [self section:OCT(@"客户端上架",@"Client review")];
+        [self link:OCT(@"客户端待审核",@"Pending clients") to:@"clients" data:pair(@"status",@"pending")];
+        [self link:OCT(@"已上架客户端",@"Listed clients") to:@"clients" data:pair(@"status",@"approved")];
+        [self link:OCT(@"已驳回客户端",@"Rejected clients") to:@"clients" data:pair(@"status",@"rejected")];
+        [self section:@""];
+        [self link:OCT(@"操作日志",@"Activity log") to:@"logs" data:nil];
+        [tableView reloadData];
         NSMutableArray *lines=[NSMutableArray array];
         for(NSString *key in [[stats allKeys] sortedArrayUsingSelector:@selector(compare:)]){
             NSString *v=plainValue([stats objectForKey:key]);if(v)[lines addObject:[NSString stringWithFormat:@"%@  %@",serviceState(key),v]];
@@ -1449,6 +1500,7 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
     NSDictionary *entry=[self itemAt:path]; NSString *detail=field(entry,@"detail");
     NSDictionary *data=[entry objectForKey:@"data"];
     if([data objectForKey:@"portrait"]) return number([[data objectForKey:@"portrait"] objectForKey:@"cover"])?139:64;
+    if([data objectForKey:@"notice"])return 83;
     if([data objectForKey:@"editor"]) return 66;
     if([data objectForKey:@"emphasis"]) return 83;
     if(!field(entry,@"next") && [detail length] && [detail length]<=11 && [field(entry,@"name") length]<7) return 46;
@@ -1464,16 +1516,17 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
     UITextField *editor=[props objectForKey:@"editor"];
     UISwitch *toggle=[props objectForKey:@"toggle"];
     if(editor || toggle) {
-        UITableViewCell *cell=[[[UITableViewCell alloc] initWithFrame:CGRectZero reuseIdentifier:nil] autorelease];
+        UITableViewCell *cell=detailCell(nil);
         cell.selectionStyle=UITableViewCellSelectionStyleNone;
         UILabel *caption=label(editor?CGRectMake(12,5,265,20):CGRectMake(12,10,176,24),editor?13:16);
         caption.font=[UIFont boldSystemFontOfSize:editor?13:16];
         if(editor) caption.textColor=[UIColor colorWithRed:.25 green:.34 blue:.48 alpha:1];
         caption.adjustsFontSizeToFitWidth=YES;caption.minimumFontSize=11;
-        caption.text=field(model,@"name"); [cell.contentView addSubview:caption];
+        caption.tag=603;caption.text=field(model,@"name"); [cell.contentView addSubview:caption];
         if(toggle) cell.accessoryView=toggle;
         if(editor) {
-            editor.borderStyle=UITextBorderStyleNone; editor.frame=CGRectMake(12,25,toggle?152:266,35);
+            CGFloat width=MAX(0,table.bounds.size.width-400);
+            editor.tag=604;editor.borderStyle=UITextBorderStyleNone; editor.frame=CGRectMake(12,25,(toggle?152:266)+width,35);
             editor.font=[UIFont systemFontOfSize:17]; editor.clearButtonMode=UITextFieldViewModeWhileEditing;
             [cell.contentView addSubview:editor];
         }
@@ -1481,7 +1534,7 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
     }
     UITableViewCell *cell=[table dequeueReusableCellWithIdentifier:@"service"];
     if(!cell) {
-        cell=[[[UITableViewCell alloc] initWithFrame:CGRectZero reuseIdentifier:@"service"] autorelease];
+        cell=detailCell(@"service");
         UILabel *name=label(CGRectZero,16), *detail=label(CGRectZero,14);
         name.tag=601; detail.tag=602; name.font=[UIFont boldSystemFontOfSize:16];
         detail.textColor=[UIColor colorWithRed:.30 green:.37 blue:.48 alpha:1];
@@ -1493,7 +1546,9 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
     NSNumber *avatar=[[entry objectForKey:@"data"] objectForKey:@"_avatar"];
     UILabel *name=(UILabel *)[cell.contentView viewWithTag:601], *line=(UILabel *)[cell.contentView viewWithTag:602];
     name.text=field(entry,@"name"); line.text=field(entry,@"detail");
-    CGFloat x=avatar?59:11, w=link?269-x:262;
+    CGFloat extra=MAX(0,table.bounds.size.width-320-(table.style==UITableViewStyleGrouped && table.bounds.size.width>480?80:0));
+    CGFloat x=avatar?59:11, w=(link?269:273)+extra-x;
+    [cell setNeedsLayout];
     name.frame=CGRectMake(x,line.text?6:(avatar?16:10),w,24);
     line.frame=CGRectMake(x,31,w,MAX(20,[self tableView:table heightForRowAtIndexPath:path]-35));
     line.numberOfLines=link?1:0; line.lineBreakMode=link?UILineBreakModeTailTruncation:UILineBreakModeCharacterWrap;
@@ -1501,10 +1556,14 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
     name.font=[UIFont boldSystemFontOfSize:emphasis?23:16];
     name.textAlignment=line.textAlignment=emphasis?UITextAlignmentCenter:UITextAlignmentLeft;
     name.textColor=emphasis || [field(model,@"next") isEqual:@"code"]?[UIColor colorWithRed:.15 green:.30 blue:.50 alpha:1]:[UIColor blackColor];
-    if(emphasis) { name.frame=CGRectMake(9,10,276,33); line.frame=CGRectMake(9,45,276,25); }
+    if([props objectForKey:@"notice"]){
+        name.frame=CGRectMake(x,7,w,22);
+        line.frame=CGRectMake(x,30,w,44);
+        line.numberOfLines=2;line.lineBreakMode=UILineBreakModeTailTruncation;
+    }else if(emphasis) { name.frame=CGRectMake(9,10,276+extra,33); line.frame=CGRectMake(9,45,276+extra,25); }
     else if(!link && line.text && [line.text length]<=11 && [name.text length]<7) {
         name.frame=CGRectMake(11,10,105,24);
-        line.frame=CGRectMake(118,10,162,24); line.textAlignment=UITextAlignmentRight;
+        line.frame=CGRectMake(118,10,162+extra,24); line.textAlignment=UITextAlignmentRight;
     }
     if(avatar || [cell.contentView viewWithTag:306])[owner bindAvatarIn:cell.contentView name:avatar?name.text:nil media:avatar];
     UIImageView *fallback=(UIImageView *)[cell.contentView viewWithTag:1115];
@@ -1527,6 +1586,10 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
     NSDictionary *entry=[self itemAt:path]; NSString *next=field(entry,@"next");
     NSDictionary *data=[entry objectForKey:@"data"]; if(!next) return;
     if(![next length])return;
+    if([next isEqual:@"noticePost"]){
+        if(number([data objectForKey:@"moment_id"])>0)[self perform:@"moments.get" params:pair(@"moment_id",[data objectForKey:@"moment_id"])];
+        return;
+    }
     if([next isEqual:@"resetTheme"]){[self resetPalette];[self myThemes];return;}
     if([next isEqual:@"!palette"]){[owner finishService:next result:data params:nil];[self myThemes];return;}
     if([next isEqual:@"friendReply"]) {

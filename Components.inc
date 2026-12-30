@@ -59,6 +59,25 @@ static void glassStops(CGFloat *out,UIColor *color){
 }
 static CGFloat bubbleGlass[2][20];
 static NSMutableDictionary *bubbleTiles;
+static NSMutableArray *tileUseOrder;
+static NSUInteger bubbleTileBytes;
+static NSUInteger bubbleCost(UIImage *tile) {
+    CGImageRef image=tile.CGImage;
+    return image?CGImageGetBytesPerRow(image)*CGImageGetHeight(image):0;
+}
+static void rememberTile(NSNumber *key,UIImage *tile,NSUInteger maxCount,NSUInteger budget){
+    NSUInteger size=bubbleCost(tile);
+    if(size==0 || size>budget)return;
+    if(!tileUseOrder)tileUseOrder=[[NSMutableArray alloc] init];
+    while([tileUseOrder count] && ([tileUseOrder count]>=maxCount || bubbleTileBytes>budget-size)){
+        NSNumber *oldest=[tileUseOrder objectAtIndex:0];
+        NSUInteger bytes=bubbleCost([bubbleTiles objectForKey:oldest]);
+        bubbleTileBytes-=MIN(bytes,bubbleTileBytes);
+        [bubbleTiles removeObjectForKey:oldest];
+        [tileUseOrder removeObjectAtIndex:0];
+    }
+    [bubbleTiles setObject:tile forKey:key];[tileUseOrder addObject:key];bubbleTileBytes+=size;
+}
 static UIColor *bubbleFill[2],*bubbleInk[2];
 static BOOL darkFill[2];
 static void bubblePalette(int direction,UIColor *fill,UIColor *ink) {
@@ -79,7 +98,7 @@ static void bubblePalette(int direction,UIColor *fill,UIColor *ink) {
 }
 
 static void clearComponentCaches(void){
-    [bubbleTiles removeAllObjects];
+    [bubbleTiles removeAllObjects];[tileUseOrder removeAllObjects];bubbleTileBytes=0;
     [emblemCache removeAllObjects];
 }
 static NSArray *supportedColors(void){

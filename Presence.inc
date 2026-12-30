@@ -132,7 +132,8 @@ static BOOL liveUpgrade(int fd) {
                                 ok=![kind isEqual:@"error"] && ![kind isEqual:@"kick"];
                             }
                         }
-                    } @finally { [packet drain]; }
+                    } @catch(NSException *error) { ok=NO; }
+                    [packet drain];
                     if(!ok)break;
                 }
             }

@@ -279,7 +279,7 @@ static NSString *exportLine(NSDictionary *row,NSDictionary *people,NSDateFormatt
         all.frame=CGRectMake(13,8,294,42);[footer addSubview:all];
         UILabel *note=label(CGRectMake(12,53,296,45),13);note.numberOfLines=2;note.textColor=[UIColor darkGrayColor];note.textAlignment=UITextAlignmentCenter;
         note.text=OCT(@"点按会话导出明文 TXT，仅含本机记录。\n请妥善保管导出文件。",@"Tap a chat to export local text only.\nKeep the TXT file private.");[footer addSubview:note];
-        detailPage.tableView.tableFooterView=footer;
+        detailPage.tableView.tableFooterView=centeredPanel(footer);
     }else listHint(detailPage.tableView,OCT(@"暂无本地聊天记录",@"No local history"));
     [detailPage.tableView reloadData];
 }
