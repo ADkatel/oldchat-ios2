@@ -230,6 +230,7 @@ static BOOL admitMedia(NSArray *items,NSUInteger count,BOOL preview,NSTimeInterv
     return dict;
 }
 - (NSDictionary *)call:(NSString *)method params:(NSDictionary *)params token:(NSString *)token {
+    @synchronized(self) {
     if([method isEqual:@"media.getUrls"]){
         NSArray *items=[params objectForKey:@"items"];
         require(admitMedia(items,[items count],NO,[NSDate timeIntervalSinceReferenceDate]),OCT(@"媒体请求频繁，请稍后重试",@"Media limit reached. Try again shortly."));
@@ -251,6 +252,7 @@ static BOOL admitMedia(NSArray *items,NSUInteger count,BOOL preview,NSTimeInterv
     id value=[result objectForKey:@"r"];
     if([value isKindOfClass:[NSArray class]]) return [NSDictionary dictionaryWithObject:value forKey:@"items"];
     return [value isKindOfClass:[NSDictionary class]] ? value : [NSDictionary dictionary];
+    }
 }
 - (void)dealloc {
     crypto_wipe(tx,32);

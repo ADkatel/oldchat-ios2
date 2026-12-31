@@ -9,34 +9,28 @@
 
 ## 下载
 
-当前版本：`0.4.117-beta`。两个包均为未签名 IPA，需要越狱设备及对应的签名/安装方式。
+当前版本：`0.5-beta`。两个包均为未签名 IPA，需要越狱设备及对应的签名/安装方式。
 
 | 架构 | 适用设备 | 最低系统 | 安装包 |
 |---|---|---|---|
-| ARMv6 | iPhone 2G、iPhone 3G、iPod touch 1G、iPod touch 2G | iPhone OS 2.0 | [OldChat2-0.4.117-armv6-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.117-beta/OldChat2-0.4.117-armv6-beta.ipa) |
-| ARMv7 | iPhone 3GS, iPhone 4, iPad 1 | iPhone OS 3.0 | [OldChat2-0.4.117-armv7-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.117-beta/OldChat2-0.4.117-armv7-beta.ipa) |
+| ARMv6 | iPhone 2G、iPhone 3G、iPod touch 1G、iPod touch 2G | iPhone OS 2.0 | [OldChat2-0.5-armv6-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5-beta/OldChat2-0.5-armv6-beta.ipa) |
+| ARMv7 | iPhone 3GS, iPhone 4, iPad 1 | iPhone OS 3.0 | [OldChat2-0.5-armv7-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5-beta/OldChat2-0.5-armv7-beta.ipa) |
 
 校验：
 
-- ARMv6 SHA256 `bccdbd91a9701ed2d7b2635ebbed783f05fc94ef526c83dbc206511921dc993b`
-- ARMv7 SHA256 `097adb955c267b747303fc67c721f163abd24365f28b645a5fbf235a3d521e55`
-- 也可以从 [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.4.117-beta/SHA256SUMS.txt) 下载校验清单。
+- ARMv6 SHA256 `038deedbc9a64334112925cc24c3bd775785cb9cb0e70695f77ce2512b3d7a8e`
+- ARMv7 SHA256 `56a110bf74688f4766e1319e375cdc23d61d4bbbe09534525d75eda5298d9c0d`
+- 也可以从 [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5-beta/SHA256SUMS.txt) 下载校验清单。
 
-iPhone 3GS（3.1.3）已确认能启动合并包。3GS 和 iPad 共用 ARMv7 包。iPad 横屏使用分栏，竖屏使用单栏。
+3GS 和 iPad 共用 ARMv7 包。iPad 横屏使用分栏，竖屏使用单栏。
 
 只有 **ARMv6 + iPhone OS 2** 的组合需要使用 appinstall-ios2；其他组合使用对应设备/系统的安装方式。
 
 ## 当前验证状态
 
-- 两个包已通过构建与部署目标检查。本地测试包已原位升级至 iPhone 3G（2.2.1）和 iPhone 3GS（3.1.3），每台设备抽查的四份数据均保持一致。
-- iPhone OS 3.0 是 ARMv7 的构建下限，3.0 真机和本版 iPad 动画仍待验证。
-- 3G 独立测试覆盖离线历史缺口、账号隔离、重发编号、上滑后滑回及 60 秒音频分段。实际麦克风录音和跨设备送达需另测。
-
-## 0.4.117 更新
-
-- 离线时优先显示本机已有记录。点未发送气泡下方的状态可重发或删除。重启后需手动重试。每个账号最多保留 32 条待发消息，附件副本也保存在设备上。
-- 按住录音，上滑松开取消，滑回继续。长语音每 60 秒分段发送，取消当前段不会撤回之前已排队的分段。
-- 更新 iPad 分栏和侧栏动画、朋友圈媒体处理与按设备分级的内存预算。
+- 0.5 两个包已通过构建、部署目标与包结构校验；主机测试覆盖历史存储与迁移、动态、上传、离线待发和 Lua 运行时预算。
+- iPhone OS 3.0 是 ARMv7 的构建下限；真机安装、网络与界面回归仍由使用者在对应设备上验证。
+- 本版本仍为测试版，详细说明见对应的 GitHub Release 页面。
 
 ## 功能范围
 

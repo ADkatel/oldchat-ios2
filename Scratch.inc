@@ -29,6 +29,7 @@ static int advanceFoil(OCFoilGrid *g,CGPoint p) {
 // The scratch surface has no network access. One server response backs the whole ticket.
 @interface OCSilverFoil : UIControl {
     OCFoilGrid grid;
+    UITouch *foilFinger;
     UIImage *foil;
     id observer;
 }
@@ -86,13 +87,21 @@ static int advanceFoil(OCFoilGrid *g,CGPoint p) {
     [self setNeedsDisplayInRect:CGRectInset(CGRectMake(MIN(p.x,previous.x),MIN(p.y,previous.y),fabs(p.x-previous.x),fabs(p.y-previous.y)),-25,-25)];
     if(result&OCReveal)[self reveal];
 }
-- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {grid.tracing=NO;}
-- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
-    if(grid.tracing)[self rub:[[touches anyObject] locationInView:self]];
-    grid.tracing=NO;
+- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    if(!touches || (foilFinger && [touches containsObject:foilFinger])){foilFinger=nil;grid.tracing=NO;}
 }
-- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event { grid.tracing=NO; [self rub:[[touches anyObject] locationInView:self]]; }
-- (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event { [self rub:[[touches anyObject] locationInView:self]]; }
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    if(!foilFinger || ![touches containsObject:foilFinger])return;
+    if(grid.tracing)[self rub:[foilFinger locationInView:self]];
+    foilFinger=nil;grid.tracing=NO;
+}
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    if(foilFinger)return;
+    foilFinger=[touches anyObject];grid.tracing=NO;[self rub:[foilFinger locationInView:self]];
+}
+- (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+    if(foilFinger && [touches containsObject:foilFinger])[self rub:[foilFinger locationInView:self]];
+}
 @end
 
 // A cached letterpress-style reward ticket, drawn once per visit.

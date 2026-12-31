@@ -21,6 +21,8 @@ static NSString *photoBase64(const unsigned char *bytes,NSUInteger length) {
 }
 
 static NSNumber *uploadWithRef(Wire *wire,NSString *token,NSData *data,NSDictionary *params,BOOL dimensions,NSString **ref) {
+    if(dimensions && (number([params objectForKey:@"width"])<=0 || number([params objectForKey:@"height"])<=0))
+        [NSException raise:@"OldChat" format:@"%@",OCT(@"缺少图片尺寸",@"Missing image dimensions")];
     NSUInteger length=[data length];
     unsigned char hash[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256([data bytes],(CC_LONG)length,hash);

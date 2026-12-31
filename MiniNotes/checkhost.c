@@ -22,5 +22,24 @@ int main(int argc,char **argv) {
     assert(add(&m,"main.lua",(const unsigned char *)src,strlen(src)));start(&m);
     assert(miniCall(&m,"event","",NULL,NULL,0,1));lua_rawgeti(m.L,1,3);assert(lua_rawlen(m.L,-1)==1);
     miniClose(&m);assert(miniOpen(&m));assert(miniCall(&m,"install","main","while true do end",NULL,0,0));
-    assert(!miniCall(&m,"start","main",NULL,NULL,0,0));miniClose(&m);puts("CIP OK");return 0;
+    assert(!miniCall(&m,"start","main",NULL,NULL,0,0));miniClose(&m);
+#ifdef OC_TARGET
+    const char *cases[]={
+        "return string.match(string.rep('a',2048),'a*a*a*a*b')",
+        "return string.find(string.rep('a',8192),string.rep('a',256)..'b',1,true)",
+        "return string.gsub(string.rep('a',8192),'a*b','')",
+        "return string.gmatch(string.rep('a',8192),'a*b')()"
+    };
+    for(unsigned i=0;i<sizeof(cases)/sizeof(cases[0]);i++){
+        assert(miniOpen(&m));
+        assert(miniCall(&m,"install","main",cases[i],NULL,0,0));
+        assert(!miniCall(&m,"start","main",NULL,NULL,0,0));
+        assert(lua_tostring(m.L,-1) && strstr(lua_tostring(m.L,-1),"pattern work limit"));
+        assert(miniCall(&m,"install","good","assert(string.match('abc123','%d+')=='123'); return ui.page{title='ok'}",NULL,0,0));
+        assert(miniCall(&m,"start","good",NULL,NULL,0,0));
+        miniClose(&m);
+    }
+    puts("PASS bounded Lua match, plain find, gsub, gmatch and per-call recovery");
+#endif
+    puts("CIP OK");return 0;
 }

@@ -10,6 +10,15 @@ static BOOL execSQL(sqlite3 *db,const char *sql,NSString **error) {
     if(msg) sqlite3_free(msg);
     return rc==SQLITE_OK;
 }
+// Only a clean v2 schema can be migrated or read without tombstone filtering.
+// Treat an inconclusive schema read like a partial migration.
+static BOOL noRemovalTable(sqlite3 *db){
+    sqlite3_stmt *query=NULL;
+    if(sqlite3_prepare_v2(db,"SELECT 1 FROM sqlite_master WHERE name='local_removed' COLLATE NOCASE",-1,&query,NULL)!=SQLITE_OK)return NO;
+    BOOL clean=sqlite3_step(query)==SQLITE_DONE;
+    sqlite3_finalize(query);
+    return clean;
+}
 static BOOL coverageHasIDColumn(sqlite3 *db) {
     sqlite3_stmt *stmt=NULL;
     if(sqlite3_prepare_v2(db,"PRAGMA table_info(coverage)",-1,&stmt,NULL)!=SQLITE_OK) return NO;
@@ -61,12 +70,14 @@ static NSInteger historyOrder(id left,id right,void *context){
     chmod([path fileSystemRepresentation],0600);
     sqlite3_busy_timeout(db,3000);
     if(!execSQL(db,"PRAGMA cache_size=100",error)) { [self release]; return nil; }
-    int schema=0;
+    int schema=-1;
     sqlite3_stmt *versionStmt=NULL;
     if(sqlite3_prepare_v2(db,"PRAGMA user_version",-1,&versionStmt,NULL)==SQLITE_OK) {
         if(sqlite3_step(versionStmt)==SQLITE_ROW) schema=sqlite3_column_int(versionStmt,0);
         sqlite3_finalize(versionStmt);
     }
+    if(schema<0){ if(error)*error=OCT(@"无法读取数据库版本",@"Cannot read database version");[self release];return nil; }
+    if(schema>3){if(error)*error=OCT(@"聊天数据库版本过新",@"Unsupported history database version");[self release];return nil;}
     if(schema<2) {
         if(!execSQL(db,"CREATE TABLE IF NOT EXISTS messages (chat_id INTEGER NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(chat_id,seq)); CREATE TABLE IF NOT EXISTS coverage (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, direction TEXT NOT NULL, anchor INTEGER NOT NULL, first_seq INTEGER NOT NULL DEFAULT 0, last_seq INTEGER NOT NULL DEFAULT 0, has_more INTEGER, payload BLOB); CREATE INDEX IF NOT EXISTS coverage_page_lookup ON coverage(chat_id,direction,anchor); CREATE INDEX IF NOT EXISTS coverage_page_range ON coverage(chat_id,direction,anchor,first_seq,last_seq); CREATE TABLE IF NOT EXISTS sync_events (pts INTEGER PRIMARY KEY, payload BLOB NOT NULL); CREATE TABLE IF NOT EXISTS sync_meta (name TEXT PRIMARY KEY, value INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS sync_delivery (pts INTEGER PRIMARY KEY,payload BLOB NOT NULL);",error)) { [self release]; return nil; }
         if(!coverageHasIDColumn(db)) {
@@ -77,11 +88,60 @@ static NSInteger historyOrder(id left,id right,void *context){
         }
         if(!execSQL(db,"PRAGMA user_version=2",error)) { [self release]; return nil; }
     }
+    if(schema<3 && !noRemovalTable(db)){
+        if(error)*error=OCT(@"无法确认旧版删除记录",@"Cannot verify legacy deletions");
+        [self release];return nil;
+    }
+    if(schema<3 && !execSQL(db,
+        "BEGIN IMMEDIATE;"
+        "CREATE TABLE IF NOT EXISTS local_removed(chat_id INTEGER NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(chat_id,seq));"
+        "CREATE TRIGGER IF NOT EXISTS retain_removed BEFORE INSERT ON messages "
+        "WHEN EXISTS(SELECT 1 FROM local_removed WHERE chat_id=NEW.chat_id AND seq=NEW.seq) "
+        "BEGIN SELECT RAISE(IGNORE); END;"
+        "PRAGMA user_version=3;COMMIT;",error)){
+        execSQL(db,"ROLLBACK",NULL);[self release];return nil;
+    }
     return self;
+}
+- (NSSet *)removedSequencesForChat:(long long)chat {
+    sqlite3_stmt *stmt=NULL;
+    if(sqlite3_prepare_v2(db,"SELECT seq FROM local_removed WHERE chat_id=?",-1,&stmt,NULL)!=SQLITE_OK)return nil;
+    sqlite3_bind_int64(stmt,1,chat);
+    NSMutableSet *ids=[NSMutableSet set];
+    int rc;
+    while((rc=sqlite3_step(stmt))==SQLITE_ROW)
+        [ids addObject:[NSNumber numberWithLongLong:sqlite3_column_int64(stmt,0)]];
+    sqlite3_finalize(stmt);
+    return rc==SQLITE_DONE?ids:nil;
+}
+- (BOOL)deleteLocalSequences:(NSArray *)seqs chat:(long long)chat error:(NSString **)error {
+    if(chat<=0 || ![seqs isKindOfClass:[NSArray class]] || ![seqs count] || [seqs count]>20){
+        if(error)*error=OCT(@"删除项目无效",@"Invalid selection");return NO;
+    }
+    if(!execSQL(db,"BEGIN IMMEDIATE",error))return NO;
+    sqlite3_stmt *replace=NULL,*mark=NULL;
+    BOOL ok=sqlite3_prepare_v2(db,"INSERT OR REPLACE INTO messages(chat_id,seq,payload) VALUES(?,?,?)",-1,&replace,NULL)==SQLITE_OK &&
+        sqlite3_prepare_v2(db,"INSERT OR IGNORE INTO local_removed(chat_id,seq) VALUES(?,?)",-1,&mark,NULL)==SQLITE_OK;
+    for(id raw in seqs){
+        long long seq=[raw respondsToSelector:@selector(longLongValue)]?[raw longLongValue]:0;
+        if(!ok || seq<=0){ok=NO;break;}
+        NSDictionary *stub=[NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithLongLong:seq],@"seq",[NSNumber numberWithBool:YES],@"local_removed",nil];
+        NSData *data=[NSPropertyListSerialization dataFromPropertyList:stub format:NSPropertyListBinaryFormat_v1_0 errorDescription:NULL];
+        if(!data){ok=NO;break;}
+        sqlite3_reset(replace);sqlite3_bind_int64(replace,1,chat);sqlite3_bind_int64(replace,2,seq);
+        sqlite3_bind_blob(replace,3,[data bytes],(int)[data length],SQLITE_TRANSIENT);
+        sqlite3_reset(mark);sqlite3_bind_int64(mark,1,chat);sqlite3_bind_int64(mark,2,seq);
+        ok=sqlite3_step(replace)==SQLITE_DONE && sqlite3_step(mark)==SQLITE_DONE;
+    }
+    sqlite3_finalize(replace);sqlite3_finalize(mark);
+    if(ok && execSQL(db,"COMMIT",error))return YES;
+    execSQL(db,"ROLLBACK",NULL);
+    if(error && !*error)*error=OCT(@"删除本机消息失败",@"Could not delete local messages");
+    return NO;
 }
 - (BOOL)clearMessagesForChat:(long long)chat error:(NSString **)error {
     if(chat<=0 || !execSQL(db,"BEGIN IMMEDIATE",error)) return NO;
-    char *sql=sqlite3_mprintf("DELETE FROM messages WHERE chat_id=%lld; DELETE FROM coverage WHERE chat_id=%lld;",chat,chat);
+    char *sql=sqlite3_mprintf("DELETE FROM messages WHERE chat_id=%lld; DELETE FROM coverage WHERE chat_id=%lld; DELETE FROM local_removed WHERE chat_id=%lld;",chat,chat,chat);
     BOOL ok=sql && execSQL(db,sql,error) && execSQL(db,"COMMIT",error);
     sqlite3_free(sql);
     if(!ok) execSQL(db,"ROLLBACK",NULL);
@@ -210,7 +270,8 @@ static NSInteger historyOrder(id left,id right,void *context){
         NSData *data=[NSData dataWithBytes:sqlite3_column_blob(stmt,0) length:sqlite3_column_bytes(stmt,0)];
         id row=[NSPropertyListSerialization propertyListFromData:data mutabilityOption:NSPropertyListImmutable format:NULL errorDescription:NULL];
         if(![row isKindOfClass:[NSDictionary class]] || numberFromRow(row)!=[seq longLongValue]) { if(error) *error=OCT(@"历史记录损坏",@"Corrupt history"); sqlite3_finalize(stmt); [ids release]; return nil; }
-        [result addObject:row];
+        // Validate each slot in the coverage proof, even when it is not visible.
+        if(![row objectForKey:@"local_removed"])[result addObject:row];
     }
     sqlite3_finalize(stmt); [ids release];
     [result sortUsingFunction:historyOrder context:NULL];
@@ -309,7 +370,7 @@ static NSInteger historyOrder(id left,id right,void *context){
 }
 - (BOOL)isHistoryStart:(long long)seq chat:(long long)chat error:(NSString **)error {
     sqlite3_stmt *stmt=NULL;
-    const char *sql="SELECT 1 FROM coverage WHERE chat_id=? AND direction='before' AND has_more=0 AND (first_seq=? OR (first_seq=0 AND anchor=?)) LIMIT 1";
+    const char *sql="SELECT 1 FROM coverage WHERE chat_id=? AND direction='before' AND has_more=0 AND (first_seq=?2 OR (first_seq=0 AND anchor=?3) OR (first_seq>0 AND first_seq<?2 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.chat_id=?1 AND m.seq>=coverage.first_seq AND m.seq<?2 AND NOT EXISTS (SELECT 1 FROM local_removed r WHERE r.chat_id=?1 AND r.seq=m.seq)) AND EXISTS(SELECT 1 FROM local_removed r WHERE r.chat_id=?1 AND r.seq=coverage.first_seq) AND last_seq>=?2)) LIMIT 1";
     int rc=sqlite3_prepare_v2(db,sql,-1,&stmt,NULL);
     if(rc==SQLITE_OK) {
         sqlite3_bind_int64(stmt,1,chat);
@@ -339,6 +400,31 @@ static int readDescendingPage(sqlite3_stmt *stmt,NSMutableArray *rows) {
     for(NSUInteger i=0;i<n/2;i++) [rows exchangeObjectAtIndex:i withObjectAtIndex:n-1-i];
     return rc;
 }
+// SDK 2 has no sqlite3_open_v2. Restrict recovery to this SELECT-only
+// transaction on an existing, regular v2 database. Reject a partial v3
+// tombstone table rather than showing records whose visibility is uncertain.
++ (NSArray *)recoverVersionTwo:(NSString *)path chat:(long long)chat before:(long long)anchor limit:(int)limit {
+    struct stat info;
+    if(chat<=0 || ![path length] || lstat([path fileSystemRepresentation],&info) || !S_ISREG(info.st_mode))return nil;
+    sqlite3 *source=NULL;
+    sqlite3_stmt *q=NULL;
+    NSMutableArray *page=nil;
+    if(sqlite3_open([path fileSystemRepresentation],&source)!=SQLITE_OK)goto done;
+    if(sqlite3_exec(source,"BEGIN",NULL,NULL,NULL)!=SQLITE_OK)goto done;
+    if(sqlite3_prepare_v2(source,"PRAGMA user_version",-1,&q,NULL)!=SQLITE_OK ||
+       sqlite3_step(q)!=SQLITE_ROW || sqlite3_column_int(q,0)!=2)goto done;
+    sqlite3_finalize(q);q=NULL;
+    if(!noRemovalTable(source))goto done;
+    if(sqlite3_prepare_v2(source,"SELECT payload FROM messages WHERE chat_id=? AND seq<=? ORDER BY seq DESC LIMIT ?",-1,&q,NULL)!=SQLITE_OK)goto done;
+    sqlite3_bind_int64(q,1,chat);sqlite3_bind_int64(q,2,anchor>0?anchor-1:LLONG_MAX);
+    sqlite3_bind_int(q,3,MAX(1,MIN(limit,512)));
+    page=[NSMutableArray array];
+    if(readDescendingPage(q,page)!=SQLITE_DONE)page=nil;
+done:
+    if(q)sqlite3_finalize(q);
+    if(source){sqlite3_exec(source,"ROLLBACK",NULL,NULL,NULL);sqlite3_close(source);}
+    return page;
+}
 - (NSArray *)coveredMessagesBefore:(long long)anchor chat:(long long)chat limit:(int)limit error:(NSString **)error {
     sqlite3_stmt *stmt=NULL;
     long long upper=anchor;
@@ -362,7 +448,7 @@ static int readDescendingPage(sqlite3_stmt *stmt,NSMutableArray *rows) {
     }
     sqlite3_finalize(stmt); stmt=NULL;
     if(anchor && lower==upper) return nil;
-    if(sqlite3_prepare_v2(db,"SELECT payload FROM messages WHERE chat_id=? AND seq>=? AND seq<=? ORDER BY seq DESC LIMIT ?",-1,&stmt,NULL)!=SQLITE_OK) goto fail;
+    if(sqlite3_prepare_v2(db,"SELECT payload FROM messages WHERE chat_id=? AND seq>=? AND seq<=? AND NOT EXISTS(SELECT 1 FROM local_removed r WHERE r.chat_id=messages.chat_id AND r.seq=messages.seq) ORDER BY seq DESC LIMIT ?",-1,&stmt,NULL)!=SQLITE_OK) goto fail;
     sqlite3_bind_int64(stmt,1,chat); sqlite3_bind_int64(stmt,2,lower); sqlite3_bind_int64(stmt,3,anchor?upper-1:upper); sqlite3_bind_int(stmt,4,limit);
     NSMutableArray *rows=[NSMutableArray array];
     int rc;
@@ -377,10 +463,13 @@ fail:
 }
 
 - (NSArray *)messagesBefore:(long long)anchor chat:(long long)chat limit:(int)limit error:(NSString **)error {
+    return [self readBefore:anchor chat:chat limit:limit includeRemoved:NO error:error];
+}
+- (NSArray *)readBefore:(long long)anchor chat:(long long)chat limit:(int)limit includeRemoved:(BOOL)raw error:(NSString **)error {
     sqlite3_stmt *stmt=NULL;
-    const char *sql="SELECT payload FROM messages WHERE chat_id=? AND seq<=? ORDER BY seq DESC LIMIT ?";
+    const char *sql=raw?"SELECT payload FROM messages WHERE chat_id=? AND seq<=? ORDER BY seq DESC LIMIT ?":"SELECT payload FROM messages WHERE chat_id=? AND seq<=? AND NOT EXISTS(SELECT 1 FROM local_removed r WHERE r.chat_id=messages.chat_id AND r.seq=messages.seq) ORDER BY seq DESC LIMIT ?";
     if(sqlite3_prepare_v2(db,sql,-1,&stmt,NULL)!=SQLITE_OK) { if(error) *error=[NSString stringWithUTF8String:sqlite3_errmsg(db)]; return nil; }
-    sqlite3_bind_int64(stmt,1,chat); sqlite3_bind_int64(stmt,2,anchor>0?anchor-1:LLONG_MAX); sqlite3_bind_int(stmt,3,MAX(1,MIN(limit,100)));
+    sqlite3_bind_int64(stmt,1,chat); sqlite3_bind_int64(stmt,2,anchor>0?anchor-1:LLONG_MAX); sqlite3_bind_int(stmt,3,MAX(1,MIN(limit,512)));
     NSMutableArray *rows=[NSMutableArray array]; int rc;
     rc=readDescendingPage(stmt,rows);
     sqlite3_finalize(stmt);
@@ -418,8 +507,8 @@ fail:
     long long lower=chainLower(db,chat,upper,error);
     if(lower<0) return nil;
     sqlite3_stmt *stmt=NULL;
-    if(sqlite3_prepare_v2(db,"SELECT payload FROM messages WHERE chat_id=? AND seq>=? AND seq<=? ORDER BY seq DESC LIMIT ?",-1,&stmt,NULL)!=SQLITE_OK) { if(error) *error=OCT(@"读取确认历史范围失败",@"Cannot read confirmed history range"); return nil; }
-    sqlite3_bind_int64(stmt,1,chat); sqlite3_bind_int64(stmt,2,lower); sqlite3_bind_int64(stmt,3,upper); sqlite3_bind_int(stmt,4,MAX(1,MIN(limit,100)));
+    if(sqlite3_prepare_v2(db,"SELECT payload FROM messages WHERE chat_id=? AND seq>=? AND seq<=? AND NOT EXISTS(SELECT 1 FROM local_removed r WHERE r.chat_id=messages.chat_id AND r.seq=messages.seq) ORDER BY seq DESC LIMIT ?",-1,&stmt,NULL)!=SQLITE_OK) { if(error) *error=OCT(@"读取确认历史范围失败",@"Cannot read confirmed history range"); return nil; }
+    sqlite3_bind_int64(stmt,1,chat); sqlite3_bind_int64(stmt,2,lower); sqlite3_bind_int64(stmt,3,upper); sqlite3_bind_int(stmt,4,MAX(1,MIN(limit,512)));
     NSMutableArray *rows=[NSMutableArray array];
     int rc;
     rc=readDescendingPage(stmt,rows);
@@ -443,8 +532,8 @@ fail:
     long long lower=chainLower(db,chat,upper,error);
     if(lower<0) return nil;
     if(anchor<lower) return nil;
-    if(sqlite3_prepare_v2(db,"SELECT payload FROM messages WHERE chat_id=? AND seq>=? AND seq<? ORDER BY seq DESC LIMIT ?",-1,&stmt,NULL)!=SQLITE_OK) goto fail;
-    sqlite3_bind_int64(stmt,1,chat); sqlite3_bind_int64(stmt,2,lower); sqlite3_bind_int64(stmt,3,anchor); sqlite3_bind_int(stmt,4,MAX(1,MIN(limit,100)));
+    if(sqlite3_prepare_v2(db,"SELECT payload FROM messages WHERE chat_id=? AND seq>=? AND seq<? AND NOT EXISTS(SELECT 1 FROM local_removed r WHERE r.chat_id=messages.chat_id AND r.seq=messages.seq) ORDER BY seq DESC LIMIT ?",-1,&stmt,NULL)!=SQLITE_OK) goto fail;
+    sqlite3_bind_int64(stmt,1,chat); sqlite3_bind_int64(stmt,2,lower); sqlite3_bind_int64(stmt,3,anchor); sqlite3_bind_int(stmt,4,MAX(1,MIN(limit,512)));
     NSMutableArray *rows=[NSMutableArray array];
     int rc;
     rc=readDescendingPage(stmt,rows);

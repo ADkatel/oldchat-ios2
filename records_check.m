@@ -1,16 +1,117 @@
 #import "OCPlatform.h"
 #import "OCRecords.h"
+#import "OCOutboxFiles.h"
+#include <unistd.h>
+#define OCT(c,e) (c)
+#include "OCDisplayText.h"
 #include <assert.h>
 #include <stdio.h>
 
 int main(void){
     NSAutoreleasePool *pool=[[NSAutoreleasePool alloc] init];
+    {
+        long long last=0;
+        assert(OCNextStamp(&last,81,NO)==81);
+        for(int j=0;j<10000;j++)assert(OCNextStamp(&last,82,YES)==-1);
+        assert(last==81 && OCNextStamp(&last,81,NO)==0 && OCNextStamp(&last,82,NO)==82);
+        assert(OCServiceLineWidth(320,YES,NO,NO)==262 && OCServiceLineWidth(320,YES,YES,NO)==258);
+        assert(OCServiceLineWidth(703,YES,NO,YES)==517 && OCServiceLineWidth(768,YES,NO,NO)==560);
+        assert(OCTitleSpan(288,56,16,64,30)==30 && OCTitleSpan(288,56,16,64,400)==142);
+        assert(OCTitleSpan(16,58,16,64,8)==1 && OCTitleSpan(288,56,0,0,0)==232);
+        puts("PASS hidden timestamps, service widths and ranked contact realignment");
+    }
+    {
+        NSDictionary *entry=[NSDictionary dictionaryWithObjectsAndKeys:@9,@"uid",@8,@"chat_id",@42,@"random_id",nil];
+        NSArray *saved=[NSArray arrayWithObject:entry];
+        NSSet *live=OCLivePartIDs(saved,9);
+        assert(live && !OCLivePartIDs(nil,9) && !OCLivePartIDs(saved,8));
+        assert(!OCLivePartIDs([saved arrayByAddingObject:entry],9));
+        assert(!OCLivePartIDs([saved arrayByAddingObject:@"corrupt"],9));
+        for(NSString *name in [NSArray arrayWithObjects:@"out-9-42-data",@"out-91-41-source",@"out-9-41-unknown",
+             @"out-9-00041-data",@"out-9-00-thumbnail",@"out-9--9-voiceData",@"out-9-2147483648-data",nil])
+            assert(!OCOrphanName(name,@"out-9-",live));
+        assert(!OCOrphanName(@"out-9-41-source",@"out-9-",nil));
+        for(NSString *key in OCPartKeys())assert(OCOrphanName([@"out-9-41-" stringByAppendingString:key],@"out-9-",live));
+        char tmp[]="/tmp/oc-out-XXXXXX";int fd=mkstemp(tmp);assert(fd>=0);close(fd);
+        NSString *path=[NSString stringWithUTF8String:tmp],*alias=[path stringByAppendingString:@".link"];
+        time_t stamp=time(NULL);
+        assert(!OCExpiredPart(path,stamp) && OCExpiredPart(path,stamp+86401));
+        assert(!symlink(tmp,[alias fileSystemRepresentation]) && !OCExpiredPart(alias,stamp+86401));
+        unlink([alias fileSystemRepresentation]);
+        assert(!link(tmp,[alias fileSystemRepresentation]) && !OCExpiredPart(path,stamp+86401));
+        unlink([alias fileSystemRepresentation]);unlink(tmp);
+        puts("PASS outbox index consistency, live parts, owner isolation, age, symlink and hardlink guards");
+    }
+    {
+        NSString *plain=@"A\u200bB\u200cC\u200dD\u2028E\u2029𠀀";
+        assert(readableEmojiLegacy(plain)==plain);
+        assert([readableEmojiLegacy(@"a\u202eb\u200ec\u2067d\u2069\u061c") isEqual:@"abcd"]);
+        assert([readableEmojiLegacy(@"1️⃣#⃣") isEqual:@"[1][#]"]);
+        assert([readableEmojiLegacy(@"🇨🇳👍🏽👨‍👩‍👧") isEqual:@"[表情][赞][表情]"]);
+        assert([readableEmojiLegacy(@"🏴\U000e0067\U000e0062\U000e007f!") isEqual:@"[表情]!"]);
+        assert([clipLabel(@"A👨‍👩‍👧B",4) isEqual:@"A…"]);
+        assert([clipLabel(@"x1️⃣y",2) isEqual:@"x…"]);
+        assert([clipLabel(@"A🇨🇳B",3) isEqual:@"A…"]);
+        assert([clipLabel(@"a\u0301b",1) isEqual:@"…"]);
+        assert([clipLabel(@"abc",0) isEqual:@""]);
+        puts("PASS bidi controls, joiners, supplementary characters, keycaps, flags and cluster clipping");
+    }
+    {
+        NSMutableArray *messages=[NSMutableArray array];
+        NSMutableSet *selection=[NSMutableSet set];
+        for(int i=1;i<=10;i++){
+            NSNumber *seq=[NSNumber numberWithInt:i];[selection addObject:seq];
+            NSMutableDictionary *r=[NSMutableDictionary dictionaryWithObjectsAndKeys:seq,@"seq",
+                [NSNumber numberWithInt:i==1?99:i==4?21:20],@"sender_id",@"18",@"chat_id",nil];
+            if(i==4){[r removeObjectForKey:@"sender_id"];[r setObject:pair(@"id",@"21") forKey:@"sender"];}
+            if(i==5)[r setObject:@"1" forKey:@"deleted"];
+            if(i==6)[r setObject:@"1" forKey:@"local_removed"];
+            if(i==7)[r setObject:@"system" forKey:@"msg_type"];
+            if(i==8)[r setObject:@"19" forKey:@"chat_id"];
+            if(i==9)[r setObject:@"5" forKey:@"type"];
+            if(i==10)[r removeObjectForKey:@"sender_id"];
+            [messages addObject:r];
+        }
+        assert(![OCReportCandidates(messages,[NSSet setWithObject:[NSNumber numberWithInt:1]],99,18) count]);
+        NSArray *choices=OCReportCandidates(messages,selection,99,18);
+        assert([choices count]==2 && number([[choices objectAtIndex:0] objectForKey:@"target_id"])==2);
+        NSDictionary *payload=OCReportRequest([choices lastObject],@"test");
+        assert([payload count]==8 && number([payload objectForKey:@"target_id"])==4 && [[payload objectForKey:@"message_seqs"] count]==6);
+        assert([[[payload objectForKey:@"message_seqs"] componentsJoinedByString:@","] isEqual:@"1,2,3,4,9,10"]);
+        assert(![OCReportCandidates(messages,[NSSet setWithObject:[NSNumber numberWithInt:10]],99,18) count]);
+        assert([OCReportCandidates(messages,[NSSet setWithObject:[NSNumber numberWithInt:9]],99,18) count]==1);
+        assert(![payload objectForKey:@"sender"] && !number([payload objectForKey:@"submit_to_court"]));
+        puts("PASS report sender eligibility, evidence order, single-target payload");
+    }
+    {
+        BOOL gap=NO;
+        NSDictionary *oldRow=pair(@"seq",@"2");
+        NSDictionary *liveRow=pair(@"seq",@"2");
+        NSDictionary *recall=[NSDictionary dictionaryWithObjectsAndKeys:@"3",@"seq",@"1",@"deleted",nil];
+        NSDictionary *deleted=[NSDictionary dictionaryWithObjectsAndKeys:@"4",@"seq",@"1",@"local_removed",nil];
+        NSArray *cache=[NSArray arrayWithObjects:oldRow,recall,deleted,pair(@"seq",@"6"),nil];
+        assert(OCMergeOpeningRows(cache,nil,&gap)==cache && !gap);
+        NSArray *live=[NSArray arrayWithObjects:liveRow,pair(@"seq",@"3"),pair(@"seq",@"4"),nil];
+        NSArray *same=OCMergeOpeningRows(cache,live,&gap);
+        assert(!gap && [same count]==4 && [same objectAtIndex:0]==liveRow);
+        assert([same objectAtIndex:1]==recall && [same objectAtIndex:2]==deleted);
+        NSArray *extra=[NSArray arrayWithObjects:pair(@"seq",@"1"),liveRow,pair(@"seq",@"5"),pair(@"seq",@"7"),nil];
+        NSArray *merged=OCMergeOpeningRows(cache,extra,&gap);
+        assert(gap && [merged count]==7);
+        for(int i=0;i<7;i++)assert(number([[merged objectAtIndex:i] objectForKey:@"seq"])==i+1);
+        gap=NO;
+        NSArray *reverse=OCMergeOpeningRows(live,cache,&gap);
+        assert(gap && [reverse objectAtIndex:1]==recall && [reverse objectAtIndex:2]==deleted);
+        puts("PASS opening cache/live merge, identity, missing ranges, recall and local tombstones");
+    }
     OCDevicePolicy old=OCPolicyForMachine(@"iPhone1,2",128,NO,NO);
     OCDevicePolicy pad=OCPolicyForMachine(@"iPad1,1",247,YES,NO);
     OCDevicePolicy retina=OCPolicyForMachine(@"iPhone3,1",503,YES,YES);
     OCDevicePolicy a5=OCPolicyForMachine(@"iPhone4,1",512,YES,YES);
     OCDevicePolicy hd=OCPolicyForMachine(@"iPad3,3",1024,YES,YES);
-    assert(old.tier==0 && OCPolicyForMachine(@"iPod2,1",128,NO,NO).tier==0);
+    OCDevicePolicy touch2=OCPolicyForMachine(@"iPod2,1",128,NO,NO);
+    assert(old.tier==0 && OCPolicyForMachine(@"iPhone1,1",128,NO,NO).tier==0 && OCPolicyForMachine(@"iPod1,1",128,NO,NO).tier==0);
+    assert(touch2.tier==1 && touch2.movingDecode==1 && old.movingDecode==0);
     assert(OCPolicyForMachine(@"iPod4,1",256,YES,YES).thumbEdge==256);
     assert(pad.tier==1 && retina.tier==2 && a5.tier==3 && hd.tier==4);
     assert(OCPolicyForMachine(@"iPad2,2",512,YES,NO).tier==3);
@@ -41,8 +142,11 @@ int main(void){
     assert(OCPolicyForMachine(@"iPad2,5",512,YES,NO).tier==3);
     assert(OCPolicyForMachine(@"iPhone2,1",256,YES,NO).tier==1);
     assert(OCPolicyForMachine(@"iPhone5,2",512,YES,YES).tier==3);
-    for(unsigned i=0;i<sizeof(OCModels)/sizeof(*OCModels);i++)
-        assert(OCPolicyForMachine(OCModels[i].model,1024,YES,YES).tier==OCModels[i].tier);
+    for(unsigned i=0;i<sizeof(OCModels)/sizeof(*OCModels);i++){
+        OCDevicePolicy policy=OCPolicyForMachine(OCModels[i].model,1024,YES,YES);
+        unsigned expected=[OCModels[i].model isEqual:@"iPod2,1"]?1:OCModels[i].tier;
+        assert(policy.tier==expected);
+    }
     OCDevicePolicy models[]={old,pad,retina,a5,hd,a6};
     unsigned history[]={50,50,75,100,100,100},members[]={40,80,150,200,200,200};
     for(unsigned level=0;level<6;level++){
@@ -73,8 +177,10 @@ int main(void){
     assert(OCScanDelay(.080,95)>.0149 && OCScanDelay(.080,95)<.0151);
     puts("PASS ARMv6, 256MB, A4, A5, A5X, unknown model, RAM caps and scan scheduling");
     assert(OCActivityLeft(320,NO)==288 && OCActivityLeft(320,YES)==250);
-    assert(OCActivityLeft(703-52,NO)+20==703-52-12);
-    assert(OCActivityLeft(1024-52,YES)+20==1024-52-50);
+    assert(OCActivityLeft(703,NO)+20==703-12);
+    assert(OCActivityLeft(768,YES)+20==768-50);
+    assert(OCContentMeasure(703,18,640)==640 && OCContentMeasure(320,18,640)==284);
+    assert(OCContentMeasure(768,24,560)==560 && OCContentMeasure(400,24,560)==352);
     OCMainLayout phone=OCMainFrames(320,460,NO,YES,NO,216,34);
     assert(phone.left==0 && phone.composerY==200 && phone.width==320 && phone.tableHeight==122);
     OCMainLayout list=OCMainFrames(768,1004,YES,NO,YES,0,0);
@@ -174,6 +280,8 @@ int main(void){
     assert(!messageAtSequence(sorted,7));
     assert(messageMinute(pair(@"created_at",@"1700000000000"))==messageMinute(pair(@"created_at",@"1700000000")));
     puts("PASS ordered input reuse / duplicate and mixed rows / timestamps");
+    assert(!OCValidCursor([NSNumber numberWithBool:YES]));
+    assert(!mediaID(pair(@"url",@"ocmedia://pub/-1/orig"),@"id",@"url"));
     assert(OCValidCursor(@"0") && OCValidCursor([NSNumber numberWithInt:0]) && OCValidCursor(@"9223372036854775807"));
     assert(!OCValidCursor(@"") && !OCValidCursor(@"x") && !OCValidCursor([NSNull null]) && !OCValidCursor(@"9223372036854775808"));
     assert(!OCValidCursor([NSNumber numberWithInt:-1]) && !OCValidCursor([NSNumber numberWithDouble:1.5]));

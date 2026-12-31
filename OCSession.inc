@@ -71,3 +71,5 @@ static NSString *restoreSessionSlot(long long *userID,NSNumber *account,BOOL *re
     *userID=parsed;
     return [record substringFromIndex:NSMaxRange(split)];
 }
+
+

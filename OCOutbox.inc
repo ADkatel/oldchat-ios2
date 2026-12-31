@@ -14,7 +14,7 @@ static NSString *pendingPart(NSString *root,NSDictionary *entry,NSString *key){
         number([entry objectForKey:@"uid"]),number([entry objectForKey:@"random_id"]),key]];
 }
 static void removeParts(NSString *root,NSDictionary *entry){
-    for(NSString *key in [NSArray arrayWithObjects:@"data",@"thumbnail",@"voiceData",@"source",nil])
+    for(NSString *key in OCPartKeys())
         if([entry objectForKey:key]) unlink([pendingPart(root,entry,key) fileSystemRepresentation]);
 }
 - (NSString *)pendingIndex {
@@ -24,25 +24,42 @@ static void removeParts(NSString *root,NSDictionary *entry){
     if(outbox && outboxOwner==uid)return;
     [outbox release];outbox=[[NSMutableArray alloc] init];
     [pendingFIFO release];pendingFIFO=[[NSMutableArray alloc] init];
-    outboxOwner=uid;
+    outboxOwner=uid;outboxIndexInvalid=NO;
     if(uid<=0)return;
-    for(id item in [NSArray arrayWithContentsOfFile:[self pendingIndex]]){
-        if(!record(item) || number([item objectForKey:@"uid"])!=uid || number([item objectForKey:@"random_id"])<=0 ||
-           number([item objectForKey:@"chat_id"])<=0)continue;
-        [outbox addObject:item];
-    }
+    NSString *path=[self pendingIndex];
+    struct stat info;
+    if(lstat([path fileSystemRepresentation],&info)!=0){outboxIndexInvalid=errno!=ENOENT;return;}
+    NSArray *saved=S_ISREG(info.st_mode)?[NSArray arrayWithContentsOfFile:path]:nil;
+    outboxIndexInvalid=OCLivePartIDs(saved,uid)==nil;
+    if(!outboxIndexInvalid)[outbox addObjectsFromArray:saved];
 }
 - (void)forgetPending:(NSDictionary *)item {
     [pendingFIFO removeObject:item];
-    [outbox removeObject:item];
-    if(!saveCache(outbox,[self pendingIndex]))[self setStatus:OCT(@"待发列表保存失败",@"Cannot save outbox")];
+    NSMutableArray *next=[NSMutableArray arrayWithArray:outbox];
+    [next removeObject:item];
+    if(!saveCache(next,[self pendingIndex])){
+        [self setStatus:OCT(@"待发列表保存失败",@"Cannot save outbox")];return;
+    }
+    [outbox setArray:next];
     removeParts(cacheRoot,item);
 }
-- (void)discardPendingFor:(NSNumber *)cid {
+- (BOOL)discardPendingFor:(NSNumber *)cid {
     [self loadPending];
-    for(NSDictionary *item in [[outbox copy] autorelease])
-        if(!cid || [cid isEqual:[item objectForKey:@"chat_id"]])[self forgetPending:item];
-    if(chat && (!cid || [cid isEqual:chat]))table.tableFooterView=nil;
+    if(outboxIndexInvalid)return NO;
+    NSMutableArray *removed=[NSMutableArray array],*kept=[NSMutableArray array];
+    for(NSDictionary *item in outbox){
+        if(!cid || [cid isEqual:[item objectForKey:@"chat_id"]])[removed addObject:item];
+        else [kept addObject:item];
+    }
+    if(![removed count])return YES;
+    [pendingFIFO removeObjectsInArray:removed];
+    if(!saveCache(kept,[self pendingIndex])){
+        [self setStatus:OCT(@"待发列表保存失败",@"Cannot save outbox")];return NO;
+    }
+    [outbox setArray:kept];
+    for(NSDictionary *item in removed)removeParts(cacheRoot,item);
+    if(chat && (!cid || [cid isEqual:chat]))[self renderPending];
+    return YES;
 }
 // The footer is independent of the server rows. A failed send has no seq.
 - (void)renderPending {
@@ -60,6 +77,7 @@ static void removeParts(NSString *root,NSDictionary *entry){
         NSString *value=field(item,@"local_draft") ?: field(item,@"body") ?: field(item,@"filename") ?: OCT(@"[图片]",@"[Photo]");
         if([item objectForKey:@"voiceData"])value=[NSString stringWithFormat:OCT(@"语音 %lld″",@"Voice %lld″"),number([item objectForKey:@"duration_ms"])/1000];
         else if([item objectForKey:@"reply_seq"])value=[@"↪ " stringByAppendingString:value];
+        value=readableEmoji(value);
         UIFont *font=[UIFont systemFontOfSize:16];
         CGSize size=[value sizeWithFont:font constrainedToSize:CGSizeMake(182,2000) lineBreakMode:UILineBreakModeCharacterWrap];
         CGFloat bw=MAX(62,ceil(size.width)+34),bh=MAX(36,ceil(size.height)+18);
@@ -68,18 +86,24 @@ static void removeParts(NSString *root,NSDictionary *entry){
         UILabel *body=label(CGRectMake(13,5,bw-29,bh-10),16);
         body.text=value;body.numberOfLines=0;body.lineBreakMode=UILineBreakModeCharacterWrap;
         [bubble addSubview:body];[footer addSubview:bubble];
-        UIButton *state=[UIButton buttonWithType:UIButtonTypeCustom];
-        state.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin;
-        state.frame=CGRectMake(w-265,y+bh,218,44);
-        state.contentHorizontalAlignment=UIControlContentHorizontalAlignmentRight;
-        state.font=[UIFont boldSystemFontOfSize:13];
-        state.tag=(NSInteger)number([item objectForKey:@"random_id"]);
-        [state setTitle:waiting?OCT(@"发送中…",@"Sending…"):OCT(@"未发送 · 点此重发",@"Not sent · Tap to retry") forState:UIControlStateNormal];
-        [state setTitleColor:waiting?[UIColor darkGrayColor]:[UIColor redColor] forState:UIControlStateNormal];
-        [state setTitleColor:[UIColor grayColor] forState:UIControlStateHighlighted];
-        state.enabled=!waiting;
-        [state addTarget:self action:@selector(pendingChoice:) forControlEvents:UIControlEventTouchUpInside];
-        [footer addSubview:state];y+=bh+44;
+        bubble.tag=(NSInteger)number([item objectForKey:@"random_id"]);
+        // Use the ordinary sent bubble. Reserve a finger-sized hit area
+        // outside the tail, without adding a second line of text.
+        CGFloat cx=CGRectGetMinX(bubble.frame)-17,cy=y+5+floor(bh/2);
+        UIView *marker;
+        if(waiting){
+            UIActivityIndicatorView *wheel=[[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleGray] autorelease];
+            [wheel startAnimating];marker=wheel;
+        }else{
+            UILabel *warning=label(CGRectMake(0,0,32,32),21);
+            warning.text=@"!";warning.font=[UIFont boldSystemFontOfSize:21];
+            warning.textColor=[UIColor colorWithRed:.82 green:.09 blue:.05 alpha:1];
+            warning.shadowColor=[UIColor whiteColor];warning.shadowOffset=CGSizeMake(0,1);
+            warning.textAlignment=UITextAlignmentCenter;marker=warning;
+        }
+        marker.center=CGPointMake(cx,cy);marker.userInteractionEnabled=NO;
+        marker.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin;
+        [footer addSubview:marker];y+=MAX(52,bh+10);
     }
     footer.frame=CGRectMake(0,0,w,y);
     table.tableFooterView=footer;
@@ -89,14 +113,29 @@ static void removeParts(NSString *root,NSDictionary *entry){
     if(!active || !token || outboxOwner!=uid || ![pendingFIFO count] || busy)return;
     [self request:@"local.outbox" params:[pendingFIFO objectAtIndex:0]];
 }
-- (void)pendingChoice:(UIButton *)sender {
-    for(NSDictionary *item in outbox){
-        if(![chat isEqual:[item objectForKey:@"chat_id"]] || number([item objectForKey:@"random_id"])!=sender.tag || [pendingFIFO containsObject:item])continue;
-        [pendingChoice release];pendingChoice=[item retain];
-        UIAlertView *alert=[[UIAlertView alloc] initWithTitle:OCT(@"消息未发送",@"Message not sent") message:nil delegate:self
-            cancelButtonTitle:OCT(@"取消",@"Cancel") otherButtonTitles:OCT(@"重新发送",@"Retry"),OCT(@"删除本地消息",@"Discard"),nil];
-        alert.tag=774;[alert show];[alert release];break;
+- (BOOL)openPendingAt:(CGPoint)point {
+    UIView *footer=table.tableFooterView;
+    if(!footer || !CGRectContainsPoint(footer.frame,point))return NO;
+    CGPoint local=[footer convertPoint:point fromView:table];
+    for(Bubble *bubble in footer.subviews){
+        if(![bubble isKindOfClass:[Bubble class]])continue;
+        CGRect hit=bubble.frame;hit.origin.x-=36;hit.size.width+=36;
+        if(!CGRectContainsPoint(hit,local))continue;
+        for(NSDictionary *item in outbox){
+            if(![chat isEqual:[item objectForKey:@"chat_id"]] || number([item objectForKey:@"random_id"])!=bubble.tag)continue;
+            if([pendingFIFO containsObject:item]){[self setStatus:OCT(@"发送中…",@"Sending…")];return YES;}
+            if(dismissibleChatSheet)return YES;
+            [pendingChoice release];pendingChoice=[item retain];
+            [self endMessagePress];outlinedBubble=[bubble retain];outlinedBubble.outlined=YES;
+            [self dismissComposerKeyboard];
+            UIActionSheet *sheet=[[UIActionSheet alloc] initWithTitle:OCT(@"未发送",@"Not sent") delegate:self cancelButtonTitle:nil destructiveButtonTitle:nil otherButtonTitles:nil];
+            [sheet addButtonWithTitle:OCT(@"重新发送",@"Retry")];
+            sheet.destructiveButtonIndex=[sheet addButtonWithTitle:OCT(@"删除",@"Delete")];
+            sheet.cancelButtonIndex=[sheet addButtonWithTitle:OCT(@"取消",@"Cancel")];
+            sheet.tag=775;[self showDismissibleChatSheet:sheet];[sheet release];return YES;
+        }
     }
+    return NO;
 }
 - (void)resolvePending:(NSInteger)index {
     NSDictionary *item=[pendingChoice autorelease];pendingChoice=nil;
@@ -109,12 +148,23 @@ static void removeParts(NSString *root,NSDictionary *entry){
 - (BOOL)queueChatItem:(NSDictionary *)params {
     if(!chat || !token || uid<=0 || ![chat isEqual:[params objectForKey:@"chat_id"]])return NO;
     [self loadPending];
+    if(outboxIndexInvalid){
+        [self setStatus:OCT(@"待发列表无法读取，未发送",@"Outbox unreadable. Not sent.")];return NO;
+    }
     if([outbox count]>=32){[self setStatus:OCT(@"请先处理未发送的消息",@"Retry or discard unsent messages first")];return NO;}
     NSMutableDictionary *entry=[NSMutableDictionary dictionaryWithDictionary:params];
     [entry setObject:[NSNumber numberWithLongLong:uid] forKey:@"uid"];
     [entry removeObjectForKey:@"folder"];
+    if(!OCLivePartIDs([NSArray arrayWithObject:entry],uid))return NO;
     for(NSDictionary *old in outbox)if([[old objectForKey:@"random_id"] isEqual:[entry objectForKey:@"random_id"]])return NO;
-    for(NSString *key in [NSArray arrayWithObjects:@"voiceData",@"data",@"thumbnail",@"source",nil]){
+    NSArray *keys=OCPartKeys();
+    for(NSString *key in keys)if([entry objectForKey:key]){
+        struct stat info;
+        if(lstat([pendingPart(cacheRoot,entry,key) fileSystemRepresentation],&info)==0 || errno!=ENOENT){
+            [self setStatus:OCT(@"附件路径不可用，请重试",@"Attachment unavailable. Try again.")];return NO;
+        }
+    }
+    for(NSString *key in keys){
         id value=[entry objectForKey:key];if(!value)continue;
         NSData *bytes=[key isEqual:@"source"]?[NSData dataWithContentsOfMappedFile:value]:value;
         NSString *path=pendingPart(cacheRoot,entry,key);
@@ -142,7 +192,7 @@ static void removeParts(NSString *root,NSDictionary *entry){
     }
     NSMutableDictionary *media=[NSMutableDictionary dictionaryWithDictionary:entry];
     [media setObject:[OCDataRoot() stringByAppendingPathComponent:@"Documents"] forKey:@"folder"];
-    for(NSString *key in [NSArray arrayWithObjects:@"voiceData",@"data",@"thumbnail",@"source",nil]){
+    for(NSString *key in OCPartKeys()){
         if(![entry objectForKey:key])continue;
         NSString *path=pendingPart(cacheRoot,entry,key);
         NSData *data=[NSData dataWithContentsOfMappedFile:path];

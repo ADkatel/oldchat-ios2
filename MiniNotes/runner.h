@@ -5,6 +5,7 @@ typedef struct {
     lua_State *L;
     size_t used;
     int fuel;
+    size_t patternFuel;
     const char *op,*a,*b,*c;
     size_t length;
     int index;

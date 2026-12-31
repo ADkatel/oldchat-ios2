@@ -150,11 +150,11 @@ static NSString *transcriptLine(NSDictionary *part){
     if(!field(part,@"quoted"))return field(part,@"body");
     return [NSString stringWithFormat:@"「%@ · %@」 %@",field(part,@"author"),field(part,@"quoted"),field(part,@"body")];
 }
-static NSString *exportLine(NSDictionary *row,NSDictionary *people,NSDateFormatter *fmt) {
+static NSString *exportVisibleLine(NSDictionary *row,NSDictionary *people,NSDateFormatter *fmt,NSSet *removed,long long cid) {
     long long when=number([row objectForKey:@"created_at"] ?: [row objectForKey:@"timestamp"]);
     if(when>100000000000LL)when/=1000;
     NSString *date=when>0?[fmt stringFromDate:[NSDate dateWithTimeIntervalSince1970:(uint32_t)when]]:@"—";
-    id sender=[row objectForKey:@"sender_id"] ?: [row objectForKey:@"from_uid"] ?: [row objectForKey:@"sender_user_id"];
+    id sender=messageSender(row);
     NSString *name=field(row,@"sender_name") ?: field(record([row objectForKey:@"sender"]),@"nickname") ?: (sender?field(record([people objectForKey:[sender description]]),@"nickname"):nil);
     NSString *content=nil;
     if(number([row objectForKey:@"deleted"]))content=OCT(@"[已删除]",@"[Deleted]");
@@ -177,7 +177,15 @@ static NSString *exportLine(NSDictionary *row,NSDictionary *people,NSDateFormatt
                 [lines appendFormat:@"\\r\\n%@ · %@",jsonLabel(item,"sender") ?: OCT(@"成员",@"Member"),transcriptLine(part)];
             }
             cJSON_Delete(bundle);content=lines;
-        }else if(raw && (type==1 || type==7 || type==8 || type==5))content=transcriptLine(transcriptPart(raw,[NSString stringWithFormat:@"%lld",type],NULL));
+        }else if(raw && (type==1 || type==7 || type==8 || type==5)){
+            NSDictionary *part=transcriptPart(raw,[NSString stringWithFormat:@"%lld",type],NULL);
+            if([removed count] && [part objectForKey:@"quoted"] && [removed containsObject:sidNumber([messageQuote(row,cid) objectForKey:@"seq"])]){
+                NSMutableDictionary *masked=[NSMutableDictionary dictionaryWithDictionary:part];
+                [masked setObject:OCT(@"原消息已删除",@"Original message deleted") forKey:@"quoted"];
+                part=masked;
+            }
+            content=transcriptLine(part);
+        }
     }
     if(!content)content=bodyText(row);
     return [NSString stringWithFormat:@"[%@] %@ (%@)\r\n%@\r\n\r\n",date,name ?: @"—",sender ?: @"—",content ?: @""];
@@ -196,13 +204,21 @@ static NSString *exportLine(NSDictionary *row,NSDictionary *people,NSDateFormatt
     NSMutableDictionary *counts=[NSMutableDictionary dictionary],*names=[NSMutableDictionary dictionary],*legacy=[NSMutableDictionary dictionary];
     NSFileManager *fm=[NSFileManager defaultManager];sqlite3 *db=NULL;sqlite3_stmt *stmt=NULL;
     FILE *out=NULL;NSString *temp=nil,*saved=nil;BOOL ok=YES;long long total=0;
+    BOOL hasRemoved=NO;
     @try {
         for(NSDictionary *dialog in [NSArray arrayWithContentsOfFile:[args objectAtIndex:2]]){
             NSNumber *cid=sidNumber([dialog objectForKey:@"chat_id"]);NSString *title=field(dialog,@"title") ?: groupName(dialog);
             if(title)[names setObject:title forKey:cid];
         }
         if([fm fileExistsAtPath:dbPath]){
-            if(sqlite3_open([dbPath fileSystemRepresentation],&db)!=SQLITE_OK || sqlite3_exec(db,"BEGIN",NULL,NULL,NULL)!=SQLITE_OK || sqlite3_prepare_v2(db,"SELECT chat_id,count(*) FROM messages GROUP BY chat_id",-1,&stmt,NULL)!=SQLITE_OK)ok=NO;
+            if(sqlite3_open([dbPath fileSystemRepresentation],&db)!=SQLITE_OK || sqlite3_busy_timeout(db,3000)!=SQLITE_OK || sqlite3_exec(db,"BEGIN",NULL,NULL,NULL)!=SQLITE_OK)ok=NO;
+            if(ok && sqlite3_prepare_v2(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_removed'",-1,&stmt,NULL)==SQLITE_OK){
+                int probe=sqlite3_step(stmt);
+                ok=(probe==SQLITE_ROW || probe==SQLITE_DONE);
+                hasRemoved=probe==SQLITE_ROW;sqlite3_finalize(stmt);stmt=NULL;
+            }else ok=NO;
+            const char *countSQL=hasRemoved?"SELECT m.chat_id,sum(CASE WHEN r.seq IS NULL THEN 1 ELSE 0 END) FROM messages m LEFT JOIN local_removed r ON m.chat_id=r.chat_id AND m.seq=r.seq GROUP BY m.chat_id":"SELECT chat_id,count(*) FROM messages GROUP BY chat_id";
+            if(ok && sqlite3_prepare_v2(db,countSQL,-1,&stmt,NULL)!=SQLITE_OK)ok=NO;
             if(ok){
                 int rc;
                 while((rc=sqlite3_step(stmt))==SQLITE_ROW)[counts setObject:[NSNumber numberWithLongLong:sqlite3_column_int64(stmt,1)] forKey:[NSNumber numberWithLongLong:sqlite3_column_int64(stmt,0)]];
@@ -219,6 +235,8 @@ static NSString *exportLine(NSDictionary *row,NSDictionary *people,NSDateFormatt
             if(count){[counts setObject:[NSNumber numberWithUnsignedInteger:count] forKey:cid];[legacy setObject:path forKey:cid];}
             [one drain];
         }
+        // Retain zero counts through the legacy scan so a stale plist cannot resurrect a cleared chat.
+        for(NSNumber *key in [counts allKeys])if(!number([counts objectForKey:key]))[counts removeObjectForKey:key];
         if(target>=0 && ok){
             NSString *folder=[[[dir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"Documents/Exports"] stringByAppendingPathComponent:[account description]];
             [fm createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];chmod([folder fileSystemRepresentation],0700);
@@ -235,15 +253,23 @@ static NSString *exportLine(NSDictionary *row,NSDictionary *people,NSDateFormatt
                 if(!ok)break;
                 if([legacy objectForKey:cid]){
                     NSArray *items=[NSArray arrayWithContentsOfFile:[legacy objectForKey:cid]];
-                    for(NSDictionary *row in items){if(!(ok=writeUTF8(out,exportLine(row,people,fmt))))break;total++;}
+                    for(NSDictionary *row in items){if(!(ok=writeUTF8(out,exportVisibleLine(row,people,fmt,nil,number(cid)))))break;total++;}
                 }else{
-                    if(sqlite3_prepare_v2(db,"SELECT payload FROM messages WHERE chat_id=? ORDER BY seq",-1,&stmt,NULL)!=SQLITE_OK){ok=NO;break;}
+                    NSMutableSet *removed=[NSMutableSet set];
+                    if(hasRemoved){
+                        if(sqlite3_prepare_v2(db,"SELECT seq FROM local_removed WHERE chat_id=?",-1,&stmt,NULL)!=SQLITE_OK){ok=NO;break;}
+                        sqlite3_bind_int64(stmt,1,number(cid));int probeRC;
+                        while((probeRC=sqlite3_step(stmt))==SQLITE_ROW)[removed addObject:[NSNumber numberWithLongLong:sqlite3_column_int64(stmt,0)]];
+                        sqlite3_finalize(stmt);stmt=NULL;
+                        if(probeRC!=SQLITE_DONE){ok=NO;break;}
+                    }
+                    if(sqlite3_prepare_v2(db,hasRemoved?"SELECT payload FROM messages m WHERE chat_id=? AND NOT EXISTS (SELECT 1 FROM local_removed r WHERE r.chat_id=m.chat_id AND r.seq=m.seq) ORDER BY seq":"SELECT payload FROM messages WHERE chat_id=? ORDER BY seq",-1,&stmt,NULL)!=SQLITE_OK){ok=NO;break;}
                     sqlite3_bind_int64(stmt,1,number(cid));int rc;
                     while((rc=sqlite3_step(stmt))==SQLITE_ROW){
                         NSAutoreleasePool *one=[[NSAutoreleasePool alloc] init];
                         NSData *data=[NSData dataWithBytes:sqlite3_column_blob(stmt,0) length:sqlite3_column_bytes(stmt,0)];
                         NSDictionary *row=record([NSPropertyListSerialization propertyListFromData:data mutabilityOption:NSPropertyListImmutable format:NULL errorDescription:NULL]);
-                        ok=row && writeUTF8(out,exportLine(row,people,fmt));[one drain];if(!ok)break;total++;
+                        ok=row && writeUTF8(out,exportVisibleLine(row,people,fmt,removed,number(cid)));[one drain];if(!ok)break;total++;
                     }
                     sqlite3_finalize(stmt);stmt=NULL;if(rc!=SQLITE_DONE)ok=NO;
                 }

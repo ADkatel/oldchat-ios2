@@ -43,7 +43,7 @@ with open(sys.argv[1],'wb') as f: plistlib.dump(meta,f,fmt=plistlib.FMT_XML)
 PY
 python3 MiniNotes/pack.py
 cd "$out"
-flags=(-DOC_TARGET="$target" -DLUA_RAND32 -Dl_signalT=int -I"$src/vendor/lua54"
+flags=(-DOC_TARGET="$target" -DLUA_RAND32 -Dl_signalT=int -I"$src/vendor/lua54" -I"$src/MiniNotes"
        -target "$arch-apple-ios$minimum" -isysroot "$sdk" -Os -ffixed-r9 -std=gnu99
        -fobjc-exceptions -DCJSON_NESTING_LIMIT=24 -Wall -Wextra -Wno-unused-parameter
        -Wno-sign-compare -Wno-deprecated-declarations -Werror=unguarded-availability)

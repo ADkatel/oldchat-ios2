@@ -139,20 +139,51 @@ static UIImage *voiceGlyph(void) {
 - (void)setDelegate:(id)delegate;
 - (BOOL)play;
 - (void)stop;
+@optional
+- (NSTimeInterval)currentTime;
+- (NSTimeInterval)duration;
 @end
-static UIImage *voiceWave(void) {
-    static UIImage *mark;
-    if(mark)return mark;
-    UIGraphicsBeginImageContext(CGSizeMake(24,22));CGContextRef c=UIGraphicsGetCurrentContext();
-    CGContextSetLineWidth(c,2.2);CGContextSetLineCap(c,kCGLineCapRound);
-    for(int j=1;j>=0;j--) {
-        if(j)CGContextSetRGBStrokeColor(c,1,1,1,.8);
-        else CGContextSetRGBStrokeColor(c,.17,.24,.28,1);
-        for(int i=0;i<3;i++) {
-            CGFloat x=5+i*5,h=3+i*3;
-            CGContextMoveToPoint(c,x,11-h+j);CGContextAddQuadCurveToPoint(c,x+1+h*.65,11+j,x,11+h+j);
+// Passive content inside the existing bubble. The cell remains the only tap target.
+static UIImage *voiceStateMark(BOOL playing) {
+    static UIImage *marks[2];
+    int i=playing?1:0;
+    if(marks[i])return marks[i];
+    UIGraphicsBeginImageContext(CGSizeMake(20,20));
+    CGContextRef c=UIGraphicsGetCurrentContext();
+    for(int shadow=1;shadow>=0;shadow--){
+        if(shadow)CGContextSetRGBFillColor(c,1,1,1,.9);
+        else CGContextSetRGBFillColor(c,.15,.24,.32,.95);
+        if(playing)CGContextFillRect(c,CGRectMake(4,4+shadow,12,12));
+        else {
+            CGContextMoveToPoint(c,5,3+shadow);CGContextAddLineToPoint(c,17,10+shadow);
+            CGContextAddLineToPoint(c,5,17+shadow);CGContextClosePath(c);CGContextFillPath(c);
         }
-        CGContextStrokePath(c);
     }
-    mark=[UIGraphicsGetImageFromCurrentImageContext() retain];UIGraphicsEndImageContext();return mark;
+    marks[i]=[UIGraphicsGetImageFromCurrentImageContext() retain];
+    UIGraphicsEndImageContext();return marks[i];
 }
+@interface OCVoiceMeter : UIView {
+@public
+    long long cid,seq;
+    UIImageView *mark;
+    UIProgressView *track;
+    UILabel *caption;
+}
+- (void)showPlaying:(BOOL)playing progress:(float)fraction;
+@end
+@implementation OCVoiceMeter
+- (id)initWithFrame:(CGRect)frame {
+    if((self=[super initWithFrame:frame])){
+        self.userInteractionEnabled=NO;self.backgroundColor=[UIColor clearColor];
+        mark=[[[UIImageView alloc] initWithFrame:CGRectZero] autorelease];[self addSubview:mark];
+        track=[[[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault] autorelease];[self addSubview:track];
+        caption=label(CGRectZero,13);caption.textAlignment=UITextAlignmentCenter;[self addSubview:caption];
+    }
+    return self;
+}
+- (void)showPlaying:(BOOL)playing progress:(float)fraction {
+    UIImage *image=voiceStateMark(playing);
+    if(mark.image!=image)mark.image=image;
+    track.progress=playing?fraction:0;
+}
+@end

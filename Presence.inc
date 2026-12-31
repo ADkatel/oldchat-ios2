@@ -93,6 +93,9 @@ static BOOL liveUpgrade(int fd) {
             if(![self done] && fd>=0 && fd<FD_SETSIZE && liveUpgrade(fd) && liveSend(fd,2,first)) {
                 phase=@"hello";NSTimeInterval last=[NSDate timeIntervalSinceReferenceDate],ping=last+25;
                 unsigned beats=0;
+                NSMutableData *parts=[NSMutableData data];
+                int pendingOpcode=0;
+                NSUInteger fragments=0;
                 while(![self done]) {
                     NSTimeInterval now=[NSDate timeIntervalSinceReferenceDate];
                     if(now-last>(ready?70:15))break;
@@ -105,18 +108,33 @@ static BOOL liveUpgrade(int fd) {
                     int state=select(fd+1,&rd,NULL,NULL,&tv);
                     if(!state)continue;
                     if(state<0)break;
-                    unsigned char h[2];if(!liveBytes(fd,h,2,NO) || (h[0]&240)!=128 || (h[1]&128))break;
+                    unsigned char h[2];if(!liveBytes(fd,h,2,NO) || (h[0]&112) || (h[1]&128))break;
                     int op=h[0]&15;unsigned len=h[1]&127;
                     if(len==126){unsigned char ext[2];if(!liveBytes(fd,ext,2,NO))break;len=ext[0]*256+ext[1];}
                     else if(len==127){unsigned char ext[8];if(!liveBytes(fd,ext,8,NO) || memcmp(ext,"\0\0\0\0\0",5))break;len=ext[5]*65536+ext[6]*256+ext[7];}
-                    if(len>262144 || (op>=8 && len>125) || op==8)break;
+                    BOOL final=(h[0]&128)!=0;
+                    if(len>262144 || (op>=8 && (!final || len>125)) || op==8)break;
+                    if(op<8 && ((op==0)!=!!pendingOpcode || op>2 || len+[parts length]>262144 || ++fragments>256))break;
                     NSAutoreleasePool *packet=[[NSAutoreleasePool alloc] init];
                     BOOL ok=NO;
                     @try {
                         NSMutableData *body=[NSMutableData dataWithLength:len];
                         if(liveBytes(fd,[body mutableBytes],len,NO)) {
-                            if(op==9)ok=liveSend(fd,10,body);
-                            else if(op==10)ok=YES;
+                            if(op<8){
+                                if(!final || pendingOpcode){
+                                    if(op)pendingOpcode=op;
+                                    [parts appendData:body];
+                                    if(final){
+                                        op=pendingOpcode;pendingOpcode=0;
+                                        body=[NSMutableData dataWithData:parts];[parts setLength:0];
+                                    }else op=-1;
+                                }
+                                if(final)fragments=0;
+                            }
+                            // Only authenticated binary events can update application state.
+                            if(op==-1 || op==1)ok=YES;
+                            else if(op==9)ok=liveSend(fd,10,body);
+                            else if(op==10){ok=YES;if(ready)last=[NSDate timeIntervalSinceReferenceDate];}
                             else if(op==2) {
                                 NSDictionary *event=[link liveEvent:body];
                                 NSString *kind=[event objectForKey:@"type"];

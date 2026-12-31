@@ -82,10 +82,14 @@ static id saveMini(NSDictionary *package,NSNumber *account) {
     NSNumber *ident=[package objectForKey:@"id"];
     NSString *path=miniPackage(account,ident);
     [[NSFileManager defaultManager] createDirectoryAtPath:miniFolder(account) withIntermediateDirectories:YES attributes:nil error:NULL];
+    BOOL fresh=![[NSFileManager defaultManager] fileExistsAtPath:path];
     if(![package writeToFile:path atomically:YES])return OCT(@"无法保存安装包，请检查本机空间",@"Check available space");
     chmod([path fileSystemRepresentation],0600);
     NSMutableDictionary *index=[NSMutableDictionary dictionaryWithDictionary:package]; [index removeObjectForKey:@"data"];
-    if(![index writeToFile:miniIndex(account,ident) atomically:YES])return OCT(@"无法写入小程序目录",@"Cannot write app folder");
+    if(![index writeToFile:miniIndex(account,ident) atomically:YES]){
+        if(fresh)unlink([path fileSystemRepresentation]);
+        return OCT(@"无法写入小程序目录",@"Cannot write app folder");
+    }
     return package;
 }
 static NSString *miniFiles(NSNumber *account) {
@@ -212,7 +216,12 @@ static NSString *miniValue(lua_State *L,int n) {
     [[NSFileManager defaultManager] createDirectoryAtPath:miniFolder(account) withIntermediateDirectories:YES attributes:nil error:NULL];
     statePath=[[miniFolder(account) stringByAppendingPathComponent:[NSString stringWithFormat:@"state-%lld.plist",ident]] copy];
     stored=[[NSArray arrayWithContentsOfFile:statePath] retain];
-    for(NSArray *r in stored) if([r count]!=3 || !miniCall(&vm,"restore",[[r objectAtIndex:0] UTF8String],[[r objectAtIndex:1] UTF8String],[[r objectAtIndex:2] UTF8String],0,0))return NO;
+    for(id r in stored){
+        if(![r isKindOfClass:[NSArray class]] || [r count]!=3)continue;
+        BOOL valid=YES;
+        for(id v in r)if(![v isKindOfClass:[NSString class]])valid=NO;
+        if(valid && !miniCall(&vm,"restore",[[r objectAtIndex:0] UTF8String],[[r objectAtIndex:1] UTF8String],[[r objectAtIndex:2] UTF8String],0,0))return NO;
+    }
     if(!miniCall(&vm,"start",[entry UTF8String],NULL,NULL,0,0))return NO;
     [self renderPage];return YES;
 }
@@ -231,7 +240,9 @@ static NSString *miniValue(lua_State *L,int n) {
     if(!vm.L || self.navigationController.topViewController!=self) return;
     int idx=[[params objectAtIndex:0] intValue];
     if(!miniCall(&vm,"event",[[params objectAtIndex:1] UTF8String],NULL,NULL,0,idx)) {
-        [owner notify:OCT(@"此操作暂不支持",@"Action unsupported") message:OCT(@"脚本需要其他接口，或超出本机运行限制。",@"Script requires other APIs or exceeds device limits.")];
+        // A failed draw may already have invalidated Lua's widget handles.
+        updating=YES;tableView.userInteractionEnabled=NO;
+        [owner notify:OCT(@"请退出并重新打开小程序",@"Reopen this mini app") message:OCT(@"脚本需要其他接口，或超出本机运行限制。",@"Script requires other APIs or exceeds device limits.")];
         [tableView reloadData]; return;
     }
     [self renderPage];

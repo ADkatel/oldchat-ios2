@@ -30,7 +30,7 @@ static long long mediaID(id item, NSString *idKey, NSString *urlKey) {
         NSArray *parts=[ref componentsSeparatedByString:@"/"];
         if([parts count]>3) mid=number([parts objectAtIndex:3]);
     }
-    return mid;
+    return mid>0?mid:0;
 }
 static NSDictionary *pair(NSString *key,id value) {
     return value?[NSDictionary dictionaryWithObject:value forKey:key]:[NSDictionary dictionary];
@@ -57,13 +57,92 @@ static NSArray *orderedMessages(NSArray *items){
     }
     return items;
 }
+static BOOL isRecalled(NSDictionary *row) {
+    id deleted=[row objectForKey:@"deleted"];
+    if([deleted respondsToSelector:@selector(boolValue)] && [deleted boolValue])return YES;
+    id ext=[row objectForKey:@"ext"];
+    return [ext isKindOfClass:[NSDictionary class]] && number([ext objectForKey:@"recalled_by"])>0;
+}
+// The database and live window are ordered by sequence. A late read must
+// not undo a recall or local deletion. Otherwise keep the live object and
+// its presentation caches. The high-water mark still comes from storage.
+static NSArray *OCMergeOpeningRows(NSArray *saved,NSArray *live,BOOL *needsLatest){
+    if(![live count])return saved;
+    NSUInteger i=0,j=0,n=[saved count],m=[live count];
+    NSMutableArray *merged=[NSMutableArray arrayWithCapacity:n+m];
+    while(i<n && j<m){
+        NSDictionary *a=[saved objectAtIndex:i],*b=[live objectAtIndex:j];
+        long long x=number([a objectForKey:@"seq"]),y=number([b objectForKey:@"seq"]);
+        if(x<y){[merged addObject:a];i++;}
+        else if(y<x){
+            [merged addObject:b];j++;
+            if(y>0)*needsLatest=YES;
+        }else{
+            BOOL preserve=number([a objectForKey:@"local_removed"]) ||
+                (isRecalled(a) && !number([b objectForKey:@"local_removed"]) && !isRecalled(b));
+            [merged addObject:preserve?a:b];i++;j++;
+        }
+    }
+    while(i<n)[merged addObject:[saved objectAtIndex:i++]];
+    while(j<m){
+        NSDictionary *b=[live objectAtIndex:j++];
+        if(number([b objectForKey:@"seq"])>0)*needsLatest=YES;
+        [merged addObject:b];
+    }
+    return merged;
+}
+static id messageSender(NSDictionary *row) {
+    id value=[row objectForKey:@"sender_id"];
+    if(number(value)>0)return value;
+    value=[row objectForKey:@"from_uid"];if(number(value)>0)return value;
+    value=[row objectForKey:@"sender_user_id"];if(number(value)>0)return value;
+    NSDictionary *sender=record([row objectForKey:@"sender"]);
+    value=[sender objectForKey:@"user_id"];
+    return number(value)>0?value:[sender objectForKey:@"id"];
+}
+static BOOL OCSystemMessage(NSDictionary *row) {
+    if(isRecalled(row) || number([row objectForKey:@"type"])==6)return YES;
+    NSString *kind=field(row,@"msg_type") ?: field(row,@"message_type") ?: field(row,@"type");
+    return [kind isEqual:@"system"] || [kind isEqual:@"service"];
+}
+// Evidence and report targets are different sets. Use the first selected message
+// from each eligible sender, in display order, independent of NSSet ordering.
+static NSArray *OCReportCandidates(NSArray *rows,NSSet *selection,long long mine,long long cid){
+    if(mine<=0 || cid<=0 || ![selection count] || [selection count]>20)return [NSArray array];
+    NSMutableArray *ids=[NSMutableArray array],*targets=[NSMutableArray array];
+    NSMutableSet *seen=[NSMutableSet set];
+    for(NSDictionary *row in rows){
+        if(!record(row))continue;
+        id raw=[row objectForKey:@"seq"];
+        NSNumber *seq=[NSNumber numberWithLongLong:number(raw)];
+        if(number(seq)<=0 || (![selection containsObject:raw] && ![selection containsObject:seq]))continue;
+        if([row objectForKey:@"chat_id"] && number([row objectForKey:@"chat_id"])!=cid)continue;
+        if(OCSystemMessage(row) || number([row objectForKey:@"local_removed"]) || [ids containsObject:seq])continue;
+        [ids addObject:seq];
+        NSNumber *from=[NSNumber numberWithLongLong:number(messageSender(row))];
+        if(number(from)<=0 || number(from)==mine || [seen containsObject:from])continue;
+        [seen addObject:from];
+        [targets addObject:[NSDictionary dictionaryWithObjectsAndKeys:from,@"sender",seq,@"target_id",nil]];
+    }
+    NSMutableArray *result=[NSMutableArray array];
+    for(NSDictionary *target in targets){
+        [result addObject:[NSDictionary dictionaryWithObjectsAndKeys:[target objectForKey:@"sender"],@"sender",
+            [target objectForKey:@"target_id"],@"target_id",[NSNumber numberWithLongLong:cid],@"chat_id",ids,@"message_seqs",nil]];
+    }
+    return result;
+}
+static NSDictionary *OCReportRequest(NSDictionary *choice,NSString *reason) {
+    return [NSDictionary dictionaryWithObjectsAndKeys:@"message",@"target_type",[choice objectForKey:@"target_id"],@"target_id",
+        [choice objectForKey:@"chat_id"],@"chat_id",[choice objectForKey:@"message_seqs"],@"message_seqs",
+        @"other",@"category",reason,@"reason",[NSArray array],@"screenshots",[NSNumber numberWithBool:NO],@"submit_to_court",nil];
+}
 static NSDictionary *messageAtSequence(NSArray *list,long long seq){
     NSUInteger lo=0,hi=[list count];
     while(lo<hi){
         NSUInteger index=lo+(hi-lo)/2;
         NSDictionary *item=[list objectAtIndex:index];
         long long key=number([item objectForKey:@"seq"]);
-        if(key==seq)return item;
+        if(key==seq)return [item objectForKey:@"local_removed"]?nil:item;
         if(key<seq)lo=index+1;else hi=index;
     }
     return nil;
@@ -71,6 +150,16 @@ static NSDictionary *messageAtSequence(NSArray *list,long long seq){
 static long long messageMinute(NSDictionary *item){
     long long stamp=number([item objectForKey:@"created_at"]);
     return stamp>100000000000LL?stamp/60000:stamp/60;
+}
+static inline long long OCMilliseconds(long long stamp){
+    return stamp>0 && stamp<100000000000LL?stamp*1000:stamp;
+}
+// -1 is a collapsed row, 0 means a visible row without a time label.
+static inline long long OCNextStamp(long long *last,long long minute,BOOL hidden){
+    if(hidden)return -1;
+    long long result=minute>0 && minute!=*last?minute:0;
+    *last=minute;
+    return result;
 }
 // RPC responses and old feed snapshots use both sets of field names. A false
 // flag and zero likes are authoritative; missing fields are not zero.
@@ -276,7 +365,7 @@ static BOOL OCValidCursor(id value) {
     // Accept decimal strings from older cached metadata, but never coerce
     // invalid values or overflows to a valid sync position.
     if([value isKindOfClass:[NSNumber class]])
-        return number(value)>=0 && [value isEqualToNumber:[NSNumber numberWithLongLong:number(value)]];
+        return strcmp([value objCType],@encode(BOOL))!=0 && number(value)>=0 && [value isEqualToNumber:[NSNumber numberWithLongLong:number(value)]];
     if(![value isKindOfClass:[NSString class]] || ![value length] || [value length]>19)return NO;
     for(NSUInteger i=0;i<[value length];i++) {
         unichar c=[value characterAtIndex:i]; if(c<'0' || c>'9')return NO;

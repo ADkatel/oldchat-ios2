@@ -76,6 +76,46 @@ int main(void) {
  NSDictionary *malformed=[NSDictionary dictionaryWithObjectsAndKeys:@"43",@"pts",[NSNull null],@"kind",nil];
  ok=ok && ![store commitEvents:[NSArray arrayWithObject:malformed] pts:43 error:NULL] && [store committedPTS:NULL]==42;
  ok=ok && [store clearMessagesForChat:16 error:NULL] && [store highestSeqForChat:16 error:NULL]==0 && [store highestSeqForChat:3 error:NULL]==51;
+ // Re-open a populated version 2 database and exercise both replay writers.
+ [store release];sqlite3 *db=NULL;
+ ok=ok && sqlite3_open([path fileSystemRepresentation],&db)==SQLITE_OK;
+ ok=ok && sqlite3_exec(db,"DROP TRIGGER retain_removed; DROP TABLE local_removed; PRAGMA user_version=2;",NULL,NULL,NULL)==SQLITE_OK;
+ // A reserved writer blocks the migration transaction but permits a read snapshot.
+ ok=ok && sqlite3_exec(db,"BEGIN IMMEDIATE",NULL,NULL,NULL)==SQLITE_OK;
+ error=nil;store=[[HistoryStore alloc] initWithPath:path error:&error];
+ ok=ok && !store && [error length] && [[HistoryStore recoverVersionTwo:path chat:3 before:0 limit:2] count]==1;
+ ok=ok && ![[HistoryStore recoverVersionTwo:path chat:3 before:51 limit:2] count];
+ ok=ok && sqlite3_exec(db,"ROLLBACK;CREATE TABLE local_removed(chat_id,seq)",NULL,NULL,NULL)==SQLITE_OK;
+ ok=ok && ![HistoryStore recoverVersionTwo:path chat:3 before:0 limit:2];
+ error=nil;store=[[HistoryStore alloc] initWithPath:path error:&error];
+ ok=ok && !store && [error length];
+ ok=ok && sqlite3_exec(db,"DROP TABLE local_removed; PRAGMA user_version=4",NULL,NULL,NULL)==SQLITE_OK;
+ error=nil;store=[[HistoryStore alloc] initWithPath:path error:&error];
+ ok=ok && !store && [error length] && ![HistoryStore recoverVersionTwo:path chat:3 before:0 limit:2];
+ ok=ok && sqlite3_exec(db,"PRAGMA user_version=2",NULL,NULL,NULL)==SQLITE_OK;
+ if(db)sqlite3_close(db);
+ printf("v2 locked migration / read-only recovery / partial schema guard: %s\n",ok?"PASS":"FAIL");
+ error=nil;store=[[HistoryStore alloc] initWithPath:path error:&error];
+ ok=ok && ![HistoryStore recoverVersionTwo:path chat:3 before:0 limit:2];
+ NSArray *original=[NSArray arrayWithObjects:row(41),row(42),row(43),nil];
+ NSNumber *removed=[NSNumber numberWithInt:42],*start=[NSNumber numberWithInt:41];
+ ok=ok && store && [store highestSeqForChat:3 error:NULL]==51;
+ ok=ok && [store storePage:original chat:8 direction:@"before" anchor:0 hasMore:NO error:&error];
+ ok=ok && [store deleteLocalSequences:[NSArray arrayWithObject:removed] chat:8 error:&error];
+ ok=ok && [[store removedSequencesForChat:8] containsObject:removed];
+ ok=ok && [store mergeMessages:original chat:8 error:&error] && [store storePage:original chat:8 direction:@"before" anchor:0 hasMore:NO error:&error];
+ NSDictionary *event=[NSDictionary dictionaryWithObjectsAndKeys:@"43",@"pts",@"1",@"kind",@"8",@"chat_id",row(42),@"payload",nil];
+ ok=ok && [store commitEvents:[NSArray arrayWithObject:event] pts:43 error:&error];
+ NSArray *raw=[store readBefore:0 chat:8 limit:3 includeRemoved:YES error:&error];
+ ok=ok && [raw count]==3 && [[raw objectAtIndex:1] objectForKey:@"local_removed"] && ![[raw objectAtIndex:1] objectForKey:@"body"];
+ ok=ok && [[[store confirmedPageBefore:0 chat:8 error:NULL] objectForKey:@"messages"] count]==2;
+ NSArray *visible=[store coveredMessagesThrough:43 chat:8 limit:2 error:NULL];
+ ok=ok && [visible count]==2 && [[[visible objectAtIndex:0] objectForKey:@"seq"] intValue]==41 && [store highestCoveredSeqForChat:8 error:NULL]==43;
+ ok=ok && ![store deleteLocalSequences:[NSArray arrayWithObjects:start,[NSNumber numberWithInt:0],nil] chat:8 error:NULL] && [[store removedSequencesForChat:8] count]==1;
+ ok=ok && [store mergeMessages:original chat:9 error:NULL] && [[store messagesBefore:0 chat:9 limit:3 error:NULL] count]==3;
+ ok=ok && [store deleteLocalSequences:[NSArray arrayWithObjects:start,removed,nil] chat:8 error:NULL] && [store isHistoryStart:43 chat:8 error:NULL];
+ ok=ok && [store clearMessagesForChat:8 error:NULL] && ![[store removedSequencesForChat:8] count] && ![store highestSeqForChat:8 error:NULL];
+ printf("v2 migration / local deletion / replay / isolation / rollback: %s %s\n",ok?"PASS":"FAIL",[error UTF8String] ?: "");
  printf("history-store-check: %s\n",ok?"PASS":"FAIL");
  [store release]; unlink([path fileSystemRepresentation]); [pool drain]; return ok?0:1;
 }

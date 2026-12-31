@@ -23,3 +23,8 @@ OC_TEST_ROOT="$work" "$work/session"
 "$work/upload"
 "$work/store"
 python3 history_ranges.py
+
+# Generate the host include outside the source tree.
+python3 MiniNotes/pack.py "$work/host.h"
+"$CC" -DOC_TARGET=200 -DLUA_RAND32 -Ivendor/lua54 -I"$work" MiniNotes/runner.c MiniNotes/checkhost.c vendor/lua54/*.c -lm -lz -o "$work/mini"
+timeout 10 "$work/mini" MiniNotes/oc.demo.cip

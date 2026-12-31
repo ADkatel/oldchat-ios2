@@ -2,6 +2,7 @@
 // Route names are local. Only the methods assigned below can be submitted.
 #include "Scratch.inc"
 @protocol ServiceHost
+- (void)addContact;
 - (void)showPlazaFavorites:(UIView *)container;
 - (void)chooseEmojiPhotos:(BOOL)batch;
 - (UITableViewCell *)portraitCell:(UITableView *)table entry:(NSDictionary *)entry;
@@ -156,9 +157,12 @@ static BOOL showInviteSegment(NSDictionary *account){
 }
 static NSInteger requestKind(NSInteger index,NSInteger count){
     if(index<0 || index>=count || (count!=2 && count!=3))return -1;
-    return count==2 && index==1?2:index;
+    // Segments are ordered Friends, Join requests, [Invites].
+    if(count==2)return index==0?0:2;
+    return index==0?0:(index==1?2:1);
 }
 @interface OCServicePage : OldChatDetailPage <UITableViewDataSource,UITableViewDelegate,UITextFieldDelegate,UIAlertViewDelegate,UIActionSheetDelegate> {
+    CGFloat serviceLastWidth;
     UISegmentedControl *emojiTabs,*passwordTabs,*requestTabs;
     NSMutableDictionary *inboxCache,*marketPages;
     UIView *favoritesView;
@@ -181,12 +185,13 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     BOOL miniClosing,reportedInbox;
     UISegmentedControl *fileKind,*fileOrder;
     UISwitch *hideExpired;
+    UILabel *fileExpiredLabel;
     NSMutableDictionary *fileIndex;
     BOOL filesMore;
     UITouch *miniFinger;
     CGPoint miniStart;
     BOOL miniConsumed;
-    BOOL working,needsRefresh,more,loaded;
+    BOOL working,needsRefresh,more,loaded,inboxInitialFetch;
     NSInteger offset;
     NSNumber *before;
     NSString *query;
@@ -194,8 +199,11 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
 }
 - (id)initFor:(id<ServiceHost>)host route:(NSString *)name data:(NSDictionary *)data title:(NSString *)title;
 - (void)fetch;
+- (BOOL)isRequestInbox;
+- (void)reflowServiceRows;
 - (BOOL)canRefreshInbox;
 - (void)configure;
+- (void)layoutPanelInHost:(UIView *)host;
 - (void)miniTouch:(UITouch *)touch;
 - (BOOL)isEmojiPlaza;
 - (void)fileSaved:(NSString *)name;
@@ -208,7 +216,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
 - (id)initFor:(id<ServiceHost>)host route:(NSString *)name data:(NSDictionary *)data title:(NSString *)title {
     if((self=[super init])) {
         miniAccount=[[host serviceAccountID] retain]; owner=host; route=[name copy]; context=[data copy]; ticket=[[host serviceToken] copy];
-        self.title=title;
+        self.title=readableEmoji(title);
         starts=[[NSMutableArray alloc] init]; headings=[[NSMutableArray alloc] init];
         entries=[[NSMutableArray alloc] init]; fields=[[NSMutableArray alloc] init];
         toggles=[[NSMutableDictionary alloc] init]; serviceWire=[[Wire alloc] init];
@@ -226,12 +234,22 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     [super dealloc];
 }
 - (void)row:(NSString *)name detail:(NSString *)detail to:(NSString *)next data:(NSDictionary *)data {
-    NSNumber *height=nil;
-    if(![next length] && [detail length] && ([detail length]>11 || [name length]>=7) && ![data objectForKey:@"emphasis"]){
-        CGSize size=[detail sizeWithFont:[UIFont systemFontOfSize:14] constrainedToSize:CGSizeMake(262,1200) lineBreakMode:UILineBreakModeCharacterWrap];
-        height=[NSNumber numberWithFloat:MAX(60,37+size.height)];
+    // Retain raw values for actions. Measure the same display string used by the label.
+    NSMutableDictionary *row=[NSMutableDictionary dictionaryWithObjectsAndKeys:name ?: OCT(@"详情",@"Details"),@"name",detail ?: @"",@"detail",next ?: @"",@"next",data ?: [NSDictionary dictionary],@"data",nil];
+    if(![next length] && [detail length])[row setObject:readableEmoji(detail) forKey:@"display"];
+    [entries addObject:row];
+}
+- (void)reflowServiceRows {
+    if(!tableView || tableView.bounds.size.width<300)return;
+    CGFloat width=tableView.bounds.size.width;
+    CGFloat old=serviceLastWidth;serviceLastWidth=width;
+    if(old<300 || old==width || ![entries count])return;
+    BOOL grouped=tableView.style==UITableViewStyleGrouped;
+    if(OCServiceLineWidth(old,grouped,NO,YES)==OCServiceLineWidth(width,grouped,NO,YES) &&
+       OCServiceLineWidth(old,grouped,NO,NO)==OCServiceLineWidth(width,grouped,NO,NO))return;
+    for(NSDictionary *row in entries)if([row objectForKey:@"rowHeight"]){
+        [tableView beginUpdates];[tableView endUpdates];break;
     }
-    [entries addObject:[NSDictionary dictionaryWithObjectsAndKeys:name ?: OCT(@"详情",@"Details"),@"name",detail ?: @"",@"detail",next ?: @"",@"next",data ?: [NSDictionary dictionary],@"data",height,@"rowHeight",nil]];
 }
 - (void)link:(NSString *)title to:(NSString *)next data:(NSDictionary *)data { [self row:title detail:nil to:next data:data]; }
 - (void)push:(NSString *)name data:(NSDictionary *)data title:(NSString *)title {
@@ -240,6 +258,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
 }
 - (void)hint:(NSString *)message {
     UILabel *l=label(CGRectMake(18,y,284,38),14);
+    l.tag=9640;
     l.numberOfLines=2; l.text=message; l.textColor=[UIColor colorWithRed:.23 green:.30 blue:.40 alpha:1];
     [panel addSubview:l]; y+=41;
 }
@@ -310,11 +329,31 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     [self configure];
 
     self.tableView.dataSource=self; self.tableView.delegate=self;
-    if(y>10) { panel.frame=CGRectMake(0,0,320,y); self.tableView.tableHeaderView=centeredPanel(panel); }
+    if(y>10) {
+        panel.frame=CGRectMake(0,0,320,y);
+#if OC_MODERN_SDK
+        if(UI_USER_INTERFACE_IDIOM()==UIUserInterfaceIdiomPad){
+            SEL layout=[route isEqual:@"files"]?@selector(layoutFileHeaderInHost:):@selector(layoutPanelInHost:);
+            OCAdaptiveHost *host=[[[OCAdaptiveHost alloc] initWithFrame:CGRectMake(0,0,320,y) content:panel target:self action:layout] autorelease];
+            self.tableView.tableHeaderView=host;
+        }else
+#endif
+        self.tableView.tableHeaderView=centeredPanel(panel);
+    }
+    serviceLastWidth=tableView.bounds.size.width;
     [self.tableView reloadData];
     if(readMethod) {
         spinner=[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhite];
-        [self fetch];
+        if(requestTabs) inboxInitialFetch=YES;
+        else [self fetch];
+    }
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self reflowServiceRows];
+    if(inboxInitialFetch){
+        inboxInitialFetch=NO;
+        if(!working && readMethod)[self fetch];
     }
 }
 - (void)reloadStatus {
@@ -406,7 +445,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
         [owner finishService:@"!localMovie" result:file params:nil]; return;
     }
     UIViewController *page=[[[OCContentPage alloc] init] autorelease];
-    page.title=field(file,@"name");
+    page.title=readableEmoji(field(file,@"name"));
     CGRect area=CGRectMake(0,0,320,416);
     UIImage *pic=previewPicture(path);
     if(pic) {
@@ -577,11 +616,63 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
         [bar addTarget:self action:@selector(relistFiles) forControlEvents:UIControlEventValueChanged];
         [panel addSubview:bar];
     }
-    UILabel *caption=label(CGRectMake(142,47,76,30),14);caption.text=OCT(@"隐藏已过期",@"Hide expired");
-    [panel addSubview:caption];
+    fileExpiredLabel=label(CGRectMake(142,47,76,30),14);fileExpiredLabel.text=OCT(@"隐藏已过期",@"Hide expired");
+    [panel addSubview:fileExpiredLabel];
     hideExpired=[[[UISwitch alloc] initWithFrame:CGRectMake(218,48,94,27)] autorelease];
     [hideExpired addTarget:self action:@selector(relistFiles) forControlEvents:UIControlEventValueChanged];
     [panel addSubview:hideExpired];y=82;
+}
+- (void)layoutFileHeaderInHost:(UIView *)host {
+    if(!panel || !fileKind || !fileOrder || !hideExpired)return;
+    CGFloat width=host.bounds.size.width;
+    if(width<1)width=320;
+    CGRect panelFrame=panel.frame;
+    panelFrame.origin.x=0;panelFrame.size.width=width;
+    panel.frame=panelFrame;
+    if(width>480){
+        // iPad: a full-width six-way filter on the first row and the two
+        // remaining controls on opposite sides of the second row.
+        CGFloat margin=12, avail=width-2*margin;
+        CGFloat base=floor(avail/6);
+        fileKind.frame=CGRectMake(margin,8,avail,32);
+        for(int i=0;i<6;i++)[fileKind setWidth:(i==5?avail-base*5:base) forSegmentAtIndex:i];
+        fileOrder.frame=CGRectMake(margin,48,MIN(180,floor(avail*.35f)),30);
+        hideExpired.frame=CGRectMake(width-margin-94,48,94,27);
+        fileExpiredLabel.textAlignment=UITextAlignmentRight;
+        fileExpiredLabel.frame=CGRectMake(hideExpired.frame.origin.x-6-120,47,120,30);
+    }else{
+        fileKind.frame=CGRectMake(5,7,310,32);
+        for(int i=0;i<6;i++)[fileKind setWidth:i<2?41:57 forSegmentAtIndex:i];
+        fileOrder.frame=CGRectMake(7,47,122,30);
+        fileExpiredLabel.textAlignment=UITextAlignmentLeft;
+        fileExpiredLabel.frame=CGRectMake(142,47,76,30);
+        hideExpired.frame=CGRectMake(218,48,94,27);
+    }
+}
+- (void)layoutPanelInHost:(UIView *)host {
+    if(!panel)return;
+    CGFloat width=host.bounds.size.width;
+    if(width<320)width=320;
+    CGRect panelFrame=panel.frame;
+    panelFrame.origin.x=0;panelFrame.size.width=width;
+    panel.frame=panelFrame;
+    CGFloat textWidth=OCContentMeasure(width,18,OCReadingWidth);
+    for(UIView *view in panel.subviews){
+        if([view isKindOfClass:[UILabel class]] && view.tag==9640){
+            CGRect r=view.frame;
+            // iPad prose stays centred, but at a full readable measure
+            // instead of the old 284pt phone column.
+            r.origin.x=floor((width-textWidth)/2);r.size.width=textWidth;
+            if(!CGRectEqualToRect(view.frame,r))view.frame=r;
+            UILabel *label=(UILabel *)view;
+            if(label.textAlignment!=UITextAlignmentCenter)label.textAlignment=UITextAlignmentCenter;
+        }
+    }
+    if(passwordTabs){
+        CGRect r=passwordTabs.frame;
+        r.origin.x=12;r.size.width=MIN(width-24,480);
+        if(!CGRectEqualToRect(passwordTabs.frame,r))passwordTabs.frame=r;
+    }
 }
 - (void)uploadFile {
     if(!working && [self currentAccount]) [self push:@"fileUpload" data:context title:OCT(@"上传文件",@"Upload file")];
@@ -817,16 +908,16 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     } else if([route isEqual:@"groups"]) { readMethod=@"chats.discover"; [self searchFor:OCT(@"搜索公开群聊",@"Search public groups")]; }
     else if([route isEqual:@"friendRequests"]){
         inboxCache=[[NSMutableDictionary alloc] init];
-        UIView *strip=[[[UIView alloc] initWithFrame:CGRectMake(0,0,320,44)] autorelease];
-        NSMutableArray *names=[NSMutableArray arrayWithObject:OCT(@"好友申请",@"Friends")];
+        NSMutableArray *names=[NSMutableArray arrayWithObject:OCT(@"好友",@"Friends")];
+        [names addObject:OCT(@"入群",@"Join")];
         if(showInviteSegment(info))[names addObject:OCT(@"群邀请",@"Invites")];
-        [names addObject:OCT(@"入群申请",@"Join requests")];
         requestTabs=[[UISegmentedControl alloc] initWithItems:names];
         requestTabs.segmentedControlStyle=UISegmentedControlStyleBar;
-        requestTabs.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin|UIViewAutoresizingFlexibleRightMargin;
-        requestTabs.frame=CGRectMake(6,6,308,32);requestTabs.selectedSegmentIndex=0;
+        requestTabs.frame=CGRectMake(0,0,[names count]==3?186:132,30);requestTabs.selectedSegmentIndex=0;
         [requestTabs addTarget:self action:@selector(switchInbox) forControlEvents:UIControlEventValueChanged];
-        [strip addSubview:requestTabs];[self setTopStrip:strip];
+        self.navigationItem.titleView=requestTabs;
+        tableView.alwaysBounceVertical=YES;
+        self.pageAction=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:owner action:@selector(addContact)] autorelease];
         readMethod=@"friends.requests";
     }
     else if([route isEqual:@"invite"] || [route isEqual:@"request"]) {
@@ -993,7 +1084,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
                 title=firstText(item,@"name text") ?: OCT(@"表情",@"Stickers");
                 detail=firstText(item,@"owner_name nickname");
                 mid=mediaID(item,@"media_id",@"media_url");
-                if(mid<=0)mid=mediaID(item,@"id",@"url");
+                if(mid<=0)mid=mediaID(item,@"media_id",@"url");
                 if(mid<=0)mid=mediaID(item,@"media_id",@"image_url");
                 if(mid>0) { next=@"!image"; [data setObject:[NSNumber numberWithLongLong:mid] forKey:@"media_id"]; }
             } else if([route isEqual:@"themes"]) {
@@ -1018,6 +1109,11 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
         NSString *empty=[route isEqual:@"requests"]?OCT(@"暂无入群申请",@"No join requests"):[route isEqual:@"invites"]?OCT(@"暂无群邀请",@"No invitations"):([route isEqual:@"friendRequests"]?OCT(@"暂无好友申请",@"No friend requests"):([query length]?OCT(@"没有匹配的结果",@"No results"):OCT(@"暂无记录",@"No records")));
         if(!tableView.tableFooterView)listHint(tableView,empty);
     }
+}
+- (BOOL)isRequestInbox {return requestTabs!=nil;}
+- (void)scrollViewDidEndDragging:(UIScrollView *)scroll willDecelerate:(BOOL)decelerate {
+    if(requestTabs && scroll==tableView && !working &&
+       OCFeedPull(scroll.contentOffset.y,scroll.contentSize.height,scroll.bounds.size.height,scroll.contentInset.top,scroll.contentInset.bottom))[self fetch];
 }
 - (void)switchInbox {
     NSInteger index=requestKind(requestTabs.selectedSegmentIndex,requestTabs.numberOfSegments);
@@ -1116,7 +1212,8 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     if(requestTabs && ![method isEqual:readMethod])requestTabs.enabled=NO;
     if(!spinner) spinner=[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhite];
     [spinner startAnimating];
-    self.pageAction=[[[UIBarButtonItem alloc] initWithCustomView:spinner] autorelease];
+    if(!requestTabs)self.pageAction=[[[UIBarButtonItem alloc] initWithCustomView:spinner] autorelease];
+    else if(![method isEqual:readMethod])self.pageAction.enabled=NO;
     submit.enabled=NO;
     if(![method isEqual:readMethod] && ![method isEqual:@"auth.sendEmailCode"]) {
         self.navigationItem.hidesBackButton=YES; self.navigationItem.leftBarButtonItem.enabled=NO;
@@ -1195,7 +1292,12 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
                 [entry setObject:groupName(group) ?: groupName(dialog) ?: OCT(@"群聊",@"Group") forKey:@"group_name"];
                 [all addObject:entry];
             }
-        } @catch(NSException *error){failure=[error reason];break;}
+        } @catch(NSException *error){
+            failure=[error reason];
+            // Permission changes are per group. Transport errors and rate limits affect all groups.
+            if(![failure isEqual:@"FORBIDDEN"] && ![failure isEqual:@"CHAT_NOT_FOUND"] &&
+               ![failure isEqual:@"NOT_MEMBER"] && ![failure isEqual:@"NOT_ADMIN"])break;
+        }
     }
     if(failure && ![all count])return [failure isKindOfClass:[NSString class]]?failure:OCT(@"入群申请未能刷新",@"Could not refresh requests");
     return [NSDictionary dictionaryWithObjectsAndKeys:all,@"requests",[NSNumber numberWithBool:failure!=nil],@"partial",nil];
@@ -1253,7 +1355,7 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
     if(![self currentAccount] || !self.navigationController)return;
     submit.enabled=YES;
     [spinner stopAnimating]; self.navigationItem.hidesBackButton=NO; self.navigationItem.leftBarButtonItem.enabled=YES;
-    BOOL customAction=emojiTabs || fileIndex || (miniTabs && miniTabs.selectedSegmentIndex==0 && [route isEqual:@"miniHub"]);
+    BOOL customAction=requestTabs || emojiTabs || fileIndex || (miniTabs && miniTabs.selectedSegmentIndex==0 && [route isEqual:@"miniHub"]);
     if(!customAction)self.pageAction=readMethod?[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(fetch)] autorelease]:nil;
     if(emojiTabs){
         emojiTabs.enabled=YES;[self emojiButtons];
@@ -1264,9 +1366,10 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
     }
     if(fileIndex) self.pageAction=[[[UIBarButtonItem alloc] initWithTitle:OCT(@"上传",@"Upload") style:UIBarButtonItemStyleBordered target:self action:@selector(uploadFile)] autorelease];
     if(requestTabs){
-        requestTabs.enabled=YES;
+        requestTabs.enabled=YES;self.pageAction.enabled=YES;
         if([method isEqual:@"friends.requests"] || [method isEqual:@"chats.invites.list"] || [method isEqual:@"!joinInbox"]){
-            if(record(result))[inboxCache setObject:result forKey:method];
+            if(record(result) && !number([result objectForKey:@"partial"]))[inboxCache setObject:result forKey:method];
+            else [inboxCache removeObjectForKey:method];
             if(![method isEqual:readMethod]){if(!loaded)[self fetch];return;}
         }
     }
@@ -1426,7 +1529,7 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
         }
         if([key isEqual:@"email"] && [route isEqual:@"emailChange"]) continue;
         if([key isEqual:@"presence_text"] && [value length]>16) { [owner notify:OCT(@"状态不能超过 16 字",@"Limit 16 characters") message:nil]; return nil; }
-        if(baseline && [value isEqual:field(baseline,key) ?: @""]) continue;
+        if(baseline && [value isEqual:[plainValue([baseline objectForKey:key]) description] ?: @""]) continue;
         if(![value length] && ![key isEqual:@"bio"] && ![key isEqual:@"presence_text"] && ![key isEqual:@"announcement"]) continue;
         if([key hasSuffix:@"_hours"] || [key isEqual:@"minutes"] || [key isEqual:@"user_id"] || [key isEqual:@"new_owner_id"]) {
             if([value rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet]].location!=NSNotFound ||
@@ -1497,7 +1600,7 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
     NSString *name=[headings objectAtIndex:section]; return [name length]?name:nil;
 }
 - (CGFloat)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)path {
-    NSDictionary *entry=[self itemAt:path]; NSString *detail=field(entry,@"detail");
+    NSDictionary *entry=[self itemAt:path]; NSString *detail=field(entry,@"display") ?: field(entry,@"detail");
     NSDictionary *data=[entry objectForKey:@"data"];
     if([data objectForKey:@"portrait"]) return number([[data objectForKey:@"portrait"] objectForKey:@"cover"])?139:64;
     if([data objectForKey:@"notice"])return 83;
@@ -1506,8 +1609,15 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
     if(!field(entry,@"next") && [detail length] && [detail length]<=11 && [field(entry,@"name") length]<7) return 46;
     if(field(entry,@"next")) return detail || [[entry objectForKey:@"data"] objectForKey:@"_avatar"]?60:46;
     if(!detail) return 46;
-    if([entry objectForKey:@"rowHeight"])return [[entry objectForKey:@"rowHeight"] floatValue];
-    return MAX(60,37+[detail sizeWithFont:[UIFont systemFontOfSize:14] constrainedToSize:CGSizeMake(262,1200) lineBreakMode:UILineBreakModeCharacterWrap].height);
+    CGFloat width=OCServiceLineWidth(table.bounds.size.width,table.style==UITableViewStyleGrouped,NO,[data objectForKey:@"_avatar"]!=nil);
+    if(number([entry objectForKey:@"rowWidth"])==(long long)width)return [[entry objectForKey:@"rowHeight"] floatValue];
+    CGSize size=[detail sizeWithFont:[UIFont systemFontOfSize:14] constrainedToSize:CGSizeMake(width,1200) lineBreakMode:UILineBreakModeCharacterWrap];
+    CGFloat h=MAX(60,37+ceil(size.height));
+    if([entry isKindOfClass:[NSMutableDictionary class]]){
+        [(NSMutableDictionary *)entry setObject:[NSNumber numberWithFloat:width] forKey:@"rowWidth"];
+        [(NSMutableDictionary *)entry setObject:[NSNumber numberWithFloat:h] forKey:@"rowHeight"];
+    }
+    return h;
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     NSDictionary *model=[self itemAt:path], *props=[model objectForKey:@"data"];
@@ -1522,10 +1632,10 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
         caption.font=[UIFont boldSystemFontOfSize:editor?13:16];
         if(editor) caption.textColor=[UIColor colorWithRed:.25 green:.34 blue:.48 alpha:1];
         caption.adjustsFontSizeToFitWidth=YES;caption.minimumFontSize=11;
-        caption.tag=603;caption.text=field(model,@"name"); [cell.contentView addSubview:caption];
+        caption.tag=603;caption.text=readableEmoji(field(model,@"name")); [cell.contentView addSubview:caption];
         if(toggle) cell.accessoryView=toggle;
         if(editor) {
-            CGFloat width=MAX(0,table.bounds.size.width-400);
+            CGFloat width=OCRowExtra(table.bounds.size.width,table.style==UITableViewStyleGrouped);
             editor.tag=604;editor.borderStyle=UITextBorderStyleNone; editor.frame=CGRectMake(12,25,(toggle?152:266)+width,35);
             editor.font=[UIFont systemFontOfSize:17]; editor.clearButtonMode=UITextFieldViewModeWhileEditing;
             [cell.contentView addSubview:editor];
@@ -1545,9 +1655,10 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
     BOOL link=field(entry,@"next")!=nil;
     NSNumber *avatar=[[entry objectForKey:@"data"] objectForKey:@"_avatar"];
     UILabel *name=(UILabel *)[cell.contentView viewWithTag:601], *line=(UILabel *)[cell.contentView viewWithTag:602];
-    name.text=field(entry,@"name"); line.text=field(entry,@"detail");
-    CGFloat extra=MAX(0,table.bounds.size.width-320-(table.style==UITableViewStyleGrouped && table.bounds.size.width>480?80:0));
-    CGFloat x=avatar?59:11, w=(link?269:273)+extra-x;
+    name.text=readableEmoji(field(entry,@"name")); line.text=field(entry,@"display") ?: readableEmoji(field(entry,@"detail"));
+    BOOL grouped=table.style==UITableViewStyleGrouped;
+    CGFloat extra=OCRowExtra(table.bounds.size.width,grouped);
+    CGFloat x=avatar?59:11,w=OCServiceLineWidth(table.bounds.size.width,grouped,link,avatar!=nil);
     [cell setNeedsLayout];
     name.frame=CGRectMake(x,line.text?6:(avatar?16:10),w,24);
     line.frame=CGRectMake(x,31,w,MAX(20,[self tableView:table heightForRowAtIndexPath:path]-35));

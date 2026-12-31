@@ -1,6 +1,7 @@
 #ifndef OLDCHAT_PLATFORM_H
 #define OLDCHAT_PLATFORM_H
 #import <Foundation/Foundation.h>
+#include <pthread.h>
 
 // OS profiles gate available UIKit facilities. Resource limits depend on
 // the hardware tier. Protocol ceilings and account isolation never change.
@@ -42,17 +43,21 @@ static inline OCDevicePolicy OCPolicyForMachine(NSString *machine, unsigned ramM
     enum { mb=1024*1024 };
     // History requests never exceed 100, regardless of resident row capacity.
     static const OCDevicePolicy profiles[]={
-        {0,192,2*mb,18,10,640*1024,1,2,100,180,115,4000000,NO, {50,40,20,10,60}},
-        {1,256,3*mb,24,16,mb,1,3,100,240,95,6500000,NO,        {50,80,20,12,80}},
-        {2,320,5*mb,32,20,2*mb,1,4,150,300,85,8000000,NO,      {75,150,24,16,120}},
-        {3,320,7*mb,40,28,3*mb,2,5,200,400,75,12000000,NO,     {100,200,30,20,160}},
-        {4,384,12*mb,64,36,4*mb,2,6,250,500,75,12000000,NO,    {100,200,40,20,200}},
-        {5,384,12*mb,64,40,4*mb,2,6,300,600,65,12000000,NO,    {100,200,40,20,240}}
+        {0,192,2*mb,18,24,1280*1024,0,2,100,400,115,4000000,NO, {50,40,20,10,60}},
+        {1,256,3*mb,24,28,1536*1024,1,3,100,600,95,6500000,NO,  {50,80,20,12,80}},
+        {2,320,5*mb,32,28,2*mb,1,4,150,800,85,8000000,NO,       {75,150,24,16,120}},
+        {3,320,7*mb,40,32,3*mb,2,5,200,1000,75,12000000,NO,     {100,200,30,20,160}},
+        {4,384,12*mb,64,40,4*mb,2,6,250,1400,75,12000000,NO,    {100,200,40,20,200}},
+        {5,384,12*mb,64,48,4*mb,2,6,300,1800,65,12000000,NO,    {100,200,40,20,240}}
     };
     unsigned tier=1;
     for(unsigned i=0;i<sizeof(OCModels)/sizeof(*OCModels);i++)
         if([machine isEqual:OCModels[i].model]){tier=OCModels[i].tier;break;}
-    if(!v7 || (ramMB && ramMB<190))tier=0;
+    // 3G/2G/touch1 are the weakest group. Touch 2 is one step stronger even
+    // though it is still ARMv6; keep its own profile above that floor.
+    BOOL touch2=[machine isEqual:@"iPod2,1"];
+    if(touch2)tier=1;
+    else if(!v7 || (ramMB && ramMB<190))tier=0;
     else if(ramMB && ramMB<380 && tier>1)tier=1;
     else if(ramMB && ramMB<760 && tier>3)tier=3;
     OCDevicePolicy result=profiles[tier];
@@ -90,8 +95,27 @@ static inline OCDetailFrame OCDetailFrames(double w,double h,BOOL hasMaster) {
 static inline double OCPanelInset(double host,double panel){
     return host>panel?(int)((host-panel)/2):0;
 }
-// The supplied width is the navigation bar's local width. A split pane
-// already excludes its 52-point sidebar slot, so do not subtract it twice.
+// Shared readable-column rule for tablet detail content: use the available
+// width instead of a 320pt phone strip, but cap prose at a comfortable measure.
+static inline double OCContentMeasure(double host,double inset,double cap){
+    double available=host-inset*2;
+    return available>0?MIN(available,cap):host;
+}
+// One reading measure for hints, multi-line detail text and draft grids.
+// Preserve system table margins and the full width of native control rows.
+enum { OCReadingWidth=560 };
+static inline double OCRowExtra(double width,BOOL grouped){
+    return MAX(0,width-320-((width>480 && grouped)?80:0));
+}
+static inline double OCServiceLineWidth(double width,BOOL grouped,BOOL link,BOOL avatar){
+    double available=(link?269:273)+OCRowExtra(width,grouped)-(avatar?59:11);
+    return link?available:OCContentMeasure(available,0,OCReadingWidth);
+}
+static inline double OCTitleSpan(double maxX,double inset,double indicator,double rank,double text){
+    double space=MAX(1,maxX-inset-(indicator>0?indicator+4:0));
+    return rank>0?MAX(1,MIN(space-rank-6,text)):space;
+}
+// Reserve space only for the native action in this navigation bar.
 static inline double OCActivityLeft(double width,BOOL hasAction){
     return MAX(0,width-(hasAction?70:32));
 }
@@ -156,14 +180,14 @@ static inline NSString *OCStorageBase(NSString *bundle, NSString *home) {
     return bundle;
 }
 
+static NSString *ocStorageRoot;
+static void OCInitStorageRoot(void){
+    ocStorageRoot=[OCStorageBase([[NSBundle mainBundle] bundlePath],NSHomeDirectory()) copy];
+}
 static inline NSString *OCDataRoot(void) {
-    static NSString *base;
-    if(!base){
-        @synchronized([NSBundle class]){
-            if(!base)base=[OCStorageBase([[NSBundle mainBundle] bundlePath],NSHomeDirectory()) copy];
-        }
-    }
-    return base;
+    static pthread_once_t once=PTHREAD_ONCE_INIT;
+    pthread_once(&once,OCInitStorageRoot);
+    return ocStorageRoot;
 }
 
 static inline NSString *ocSettingsPath(void){

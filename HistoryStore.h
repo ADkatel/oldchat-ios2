@@ -5,7 +5,12 @@
 @interface HistoryStore : NSObject {
     sqlite3 *db;
 }
+// Recovery only. No writable handle or synchronization cursors escape.
++ (NSArray *)recoverVersionTwo:(NSString *)path chat:(long long)chat before:(long long)anchor limit:(int)limit;
 - (id)initWithPath:(NSString *)path error:(NSString **)error;
+// Preserve page cursors without retaining a locally removed message body.
+- (BOOL)deleteLocalSequences:(NSArray *)seqs chat:(long long)chat error:(NSString **)error;
+- (NSSet *)removedSequencesForChat:(long long)chat;
 - (BOOL)clearMessagesForChat:(long long)chat error:(NSString **)error;
 - (BOOL)mergeMessages:(NSArray *)messages chat:(long long)chat error:(NSString **)error;
 // Import older plist data as unconfirmed records, without overwriting newer rows.
@@ -27,5 +32,7 @@
 - (long long)highestCoveredSeqForChat:(long long)chat error:(NSString **)error;
 - (NSArray *)coveredMessagesThrough:(long long)upper chat:(long long)chat limit:(int)limit error:(NSString **)error;
 - (NSDictionary *)confirmedMessagesBefore:(long long)anchor chat:(long long)chat limit:(int)limit error:(NSString **)error;
+// Raw suffix is for continuity checks only. User-facing pages count visible records.
+- (NSArray *)readBefore:(long long)anchor chat:(long long)chat limit:(int)limit includeRemoved:(BOOL)raw error:(NSString **)error;
 - (NSArray *)messagesBefore:(long long)anchor chat:(long long)chat limit:(int)limit error:(NSString **)error;
 @end

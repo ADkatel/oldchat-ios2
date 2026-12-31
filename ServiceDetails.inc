@@ -161,7 +161,7 @@
     for(id row in items){
         if(!record(row))continue;
         long long key=number([row objectForKey:@"id"]);
-        if(key>0)last=key;
+        if(key>0 && (!last || key<last))last=key;
         if(court) {
             if(key<=0)continue;
             NSString *title=firstText(row,@"category_label category") ?: OCT(@"案件",@"Case");

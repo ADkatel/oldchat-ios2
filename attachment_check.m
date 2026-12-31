@@ -89,7 +89,7 @@
  NSArray *parts=[[self decodeTranscript:packed] objectForKey:@"items"];assert([parts count]==2);
  assert([field([[parts objectAtIndex:0] objectForKey:@"part"],@"art") isEqual:@"Group"]);
  assert([field([[parts objectAtIndex:1] objectForKey:@"part"],@"quoted") isEqual:@"Question"]);
- NSString *txt=exportLine(merged,nil,nil);
+ NSString *txt=exportVisibleLine(merged,nil,nil,nil,0);
  assert([txt rangeOfString:@"Question"].location!=NSNotFound && [txt rangeOfString:@"Test Group"].location!=NSNotFound && [txt rangeOfString:@"OC_FWD"].location==NSNotFound);
  puts("forward card + quote + TXT round trip PASS");
  NSMutableDictionary *liked=[NSMutableDictionary dictionaryWithObjectsAndKeys:one,@"id",@"0",@"liked",@"0",@"like_count",nil];
@@ -112,9 +112,17 @@
  [photo setObject:@"2" forKey:@"type"];
  OCMessageLayout *layout=[self layoutForMessage:photo];
  assert(layout==[self layoutForMessage:photo] && [field(layout->quote,@"preview") isEqual:@"Question"]);
+ NSDictionary *reloaded=[NSDictionary dictionaryWithDictionary:photo];
+ assert(layout==[self layoutForMessage:reloaded] && layout->source==reloaded);
  NSDictionary *changed=[NSDictionary dictionaryWithObjectsAndKeys:@"3",@"type",@"Edited",@"body",peer,@"seq",nil];
  OCMessageLayout *edit=[self layoutForMessage:changed];
  assert(edit!=layout && !edit->quote && edit->kind==3 && !edit->photo);
+ assert(voiceMilliseconds(pair(@"body",@"{\"duration_ms\":3100}"))==3100);
+ assert(voiceMilliseconds(pair(@"ext",pair(@"extra",pair(@"duration_ms",@"1812"))))==1812);
+ assert(voiceMilliseconds(pair(@"extra",pair(@"duration_ms",@"4765")))==4765);
+ assert(voiceMilliseconds(pair(@"duration_ms",@"-1"))==0);
+ [self discardPresentationForSequences:[NSArray arrayWithObject:peer]];
+ assert(![measureCache objectForKey:peer]);
  NSArray *sorted=[[NSArray arrayWithObjects:pair(@"seq",@"10"),pair(@"seq",@"2"),pair(@"seq",@"99"),nil] sortedArrayUsingFunction:compareSequence context:NULL];
  assert(number([[sorted objectAtIndex:0] objectForKey:@"seq"])==2 && [sorted objectAtIndex:1]==messageAtSequence(sorted,10) && !messageAtSequence(sorted,9));
  assert(messageMinute(pair(@"created_at",@"1700000000000"))==messageMinute(pair(@"created_at",@"1700000000")));
@@ -175,6 +183,7 @@
     NSString *body=[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
     assert([body rangeOfString:@"first"].location<[body rangeOfString:@"second"].location);
     assert([body rangeOfString:@"second"].location!=NSNotFound);
+    assert([body rangeOfString:@"PRIVATE_REMOVED"].location==NSNotFound);
     unlink([path fileSystemRepresentation]);puts("TXT export order + count PASS");
 }
 @end
@@ -186,8 +195,12 @@ static void settingsTests(void) {
     assert(cacheClass(@"image-120-4-orig",12)<0 && cacheClass(@"emoji-12-demo.jpg",12)<0);
     assert(cacheClass(@"image-12-test",12)<0);
     OCEnglish=YES;assert([myMode(nil) isEqual:@"Online"]);
-    assert([exportLine(pair(@"deleted",[NSNumber numberWithInt:1]),nil,nil) rangeOfString:@"[Deleted]"].location!=NSNotFound);
+    assert([exportVisibleLine(pair(@"deleted",[NSNumber numberWithInt:1]),nil,nil,nil,0) rangeOfString:@"[Deleted]"].location!=NSNotFound);
     OCEnglish=NO;assert([myMode(nil) isEqual:@"在线"]);
+    assert([quoteExcerpt(pair(@"type",[NSNumber numberWithInt:2])) isEqual:@"[图片]"]);
+    assert(number(messageSender(pair(@"sender",pair(@"user_id",[NSNumber numberWithInt:42]))))==42);
+    NSDictionary *marker=recallMarker([NSDictionary dictionaryWithObjectsAndKeys:@"secret",@"body",@"999",@"created_at",nil],[NSNumber numberWithInt:2],42);
+    assert(isRecalled(marker) && !field(marker,@"body") && number([marker objectForKey:@"created_at"])==999);
     puts("retention classes + bilingual text PASS");
     NSString *dir=[NSString stringWithFormat:@"/tmp/oc-export-%d",getpid()];
     NSString *lib=[dir stringByAppendingPathComponent:@"Library"];
@@ -199,6 +212,10 @@ static void settingsTests(void) {
         NSDictionary *r=[NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithInt:i],@"seq",[NSNumber numberWithInt:1],@"type",i==1?@"first":@"second",@"body",nil];
         assert([store mergeMessages:[NSArray arrayWithObject:r] chat:123 error:NULL]);
     }
+    NSNumber *third=[NSNumber numberWithInt:3];
+    NSDictionary *secret=[NSDictionary dictionaryWithObjectsAndKeys:third,@"seq",@"PRIVATE_REMOVED",@"body",nil];
+    assert([store mergeMessages:[NSArray arrayWithObject:secret] chat:123 error:NULL]);
+    assert([store deleteLocalSequences:[NSArray arrayWithObject:third] chat:123 error:NULL]);
     [store release];
     ExportProbe *probe=[[[ExportProbe alloc] init] autorelease];
     for(int i=0;i<=1;i++){
@@ -234,13 +251,17 @@ int main() {
  assert(!canOpenPacket([NSDictionary dictionaryWithObjectsAndKeys:@"done",@"status",@"1",@"can_claim",nil]));
  assert(!canOpenPacket([NSDictionary dictionaryWithObjectsAndKeys:@"5",@"my_claim_amount",@"1",@"can_claim",nil]));
  NSString *raw=@"旧聊😂👍🏽";
- assert([readableEmoji(raw) isEqual:@"旧聊[笑哭][赞]"] && [raw length]==8);
+  assert([readableEmojiLegacy(raw) isEqual:@"旧聊[笑哭][赞]"] && [raw length]==8);
+  NSString *emojiShown=readableEmoji(raw);
+  assert([emojiShown isEqual:@"旧聊😂[赞]"] || [emojiShown isEqual:@"旧聊[笑哭][赞]"]);
  assert([clipLabel(raw,3) isEqual:@"旧聊…"]);
  assert([readableEmoji(@"𠀀") isEqual:@"𠀀"]);
- assert([readableEmoji(@"👨‍👩‍👧") isEqual:@"[表情]"]);
- NSDictionary *sticker=[NSDictionary dictionaryWithObjectsAndKeys:@"2",@"type",@"{\"emoji\":1,\"w\":45}",@"body",nil];
- assert(stickerImage(sticker) && [bodyText(sticker) isEqual:@"[表情]"] && !stickerImage(pair(@"type",@"2")));
- assert(stickerImage(pair(@"ext",pair(@"extra",pair(@"emoji",@"1")))));
+  NSString *familyShown=readableEmoji(@"👨‍👩‍👧");
+  assert([familyShown isEqual:@"[表情]"] || [familyShown isEqual:@"👨‍👩‍👧"]);
+  NSDictionary *sticker=[NSDictionary dictionaryWithObjectsAndKeys:@"2",@"type",@"{\"emoji\":1,\"w\":45}",@"body",nil];
+  assert(stickerImage(sticker) && [bodyText(sticker) isEqual:@"[表情]"] && !stickerImage(pair(@"type",@"2")));
+  assert(stickerImage(pair(@"ext",pair(@"extra",pair(@"emoji",@"1")))));
+  assert([readableEmoji(@"A\u202e表情") isEqual:@"A表情"]);
  NSArray *sampleRows=[NSArray arrayWithObjects:pair(@"title",@"Zulu"),pair(@"title",@"Alpha"),@"invalid",nil];
  NSArray *directory=preparedDirectory(sampleRows,nil);
  assert([directory count]==2 && [field([directory objectAtIndex:0],@"title") isEqual:@"Alpha"]);

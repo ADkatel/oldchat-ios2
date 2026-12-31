@@ -5,7 +5,7 @@
 #include "runner.h"
 #include "lauxlib.h"
 #include "lualib.h"
-#include "host.h"
+#include <host.h>
 static void *bounded(void *data,void *p,size_t old,size_t n) {
     Mini *m=data;
     if(!p) old=0;
@@ -15,6 +15,16 @@ static void *bounded(void *data,void *p,size_t old,size_t n) {
     if(next)m->used=m->used-old+n;
     return next;
 }
+// VM instruction hooks do not run while the native pattern engine is busy.
+// Charge all matchers (including iterators and nested gsub) to the same call.
+void ocMiniPatternWork(lua_State *L,size_t work) {
+    void *data=NULL;
+    if(lua_getallocf(L,&data)!=bounded)return;
+    Mini *m=data;
+    if(work>m->patternFuel){m->patternFuel=0;luaL_error(L,"pattern work limit");}
+    else m->patternFuel-=work;
+}
+static void resetBudget(Mini *m){m->fuel=350;m->patternFuel=350000;}
 static void budget(lua_State *L,lua_Debug *ar) {
     Mini *m;lua_getallocf(L,(void **)&m);
     if(--m->fuel<=0)luaL_error(L,"instruction limit");
@@ -46,12 +56,12 @@ int miniOpen(Mini *m){
     memset(m,0,sizeof(*m));
     m->L=lua_newstate(bounded,m);
     if(!m->L)return 0;
-    m->fuel=350;lua_sethook(m->L,budget,LUA_MASKCOUNT,1000);
+    resetBudget(m);lua_sethook(m->L,budget,LUA_MASKCOUNT,1000);
     lua_pushcfunction(m->L,boot);return lua_pcall(m->L,0,0,0)==0;
 }
 int miniCall(Mini *m,const char *op,const char *a,const char *b,const char *c,size_t length,int index){
     if(!m->L)return 0;
-    m->op=op;m->a=a;m->b=b;m->c=c;m->length=length;m->index=index;m->fuel=350;
+    m->op=op;m->a=a;m->b=b;m->c=c;m->length=length;m->index=index;resetBudget(m);
     lua_settop(m->L,0);lua_pushcfunction(m->L,invoke);
     return lua_pcall(m->L,0,1,0)==0;
 }
