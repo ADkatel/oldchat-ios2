@@ -9,7 +9,7 @@ A native iPhone OS 2 OldChat client. Protocol and API references come from the p
 
 ## Download
 
-Current version: `0.5-beta`. Both packages are unsigned IPAs and require a jailbroken device with an appropriate signing/installation method.
+Current version: `0.5-beta`. Both packages use a local test signature (`application-identifier=local.adkatel.oldchat2`) and require a jailbroken device with an appropriate installation method.
 
 | Architecture | Devices | Minimum OS | Package |
 |---|---|---|---|
@@ -18,8 +18,8 @@ Current version: `0.5-beta`. Both packages are unsigned IPAs and require a jailb
 
 Checksums:
 
-- ARMv6 SHA256 `038deedbc9a64334112925cc24c3bd775785cb9cb0e70695f77ce2512b3d7a8e`
-- ARMv7 SHA256 `56a110bf74688f4766e1319e375cdc23d61d4bbbe09534525d75eda5298d9c0d`
+- ARMv6 SHA256 `12ca836c4f43bf8a40a2fcc5c2a3d2269c1836a48820527f71882a7486aef5e9`
+- ARMv7 SHA256 `400c4d39e414cf657755d1962698bd7fb6142f60df923c6233945e14a26b7a32`
 - Or download [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5-beta/SHA256SUMS.txt).
 
 Use the ARMv7 package for both supported phones and iPad. The iPad layout uses a sidebar in landscape and a single pane in portrait.
@@ -44,7 +44,7 @@ Beta feature coverage changes between commits. Some entries are display-only; re
 
 ## Installation
 
-Both IPAs are unsigned:
+Both IPAs use a local test signature (`application-identifier=local.adkatel.oldchat2`):
 
 - **ARMv6 + iPhone OS 2:** use [appinstall-ios2](https://github.com/ADkatel/appinstall-ios2) for ad-hoc signing and installation.
 - **Other combinations, including ARMv7:** use the jailbreak-compatible signing/installation method available for the device and OS. This repository does not include an ARMv7 installer.

@@ -9,7 +9,7 @@
 
 ## 下载
 
-当前版本：`0.5-beta`。两个包均为未签名 IPA，需要越狱设备及对应的签名/安装方式。
+当前版本：`0.5-beta`。两个包均为本地测试签名 IPA（application-identifier=local.adkatel.oldchat2），需要越狱设备及对应的安装方式。
 
 | 架构 | 适用设备 | 最低系统 | 安装包 |
 |---|---|---|---|
@@ -18,8 +18,8 @@
 
 校验：
 
-- ARMv6 SHA256 `038deedbc9a64334112925cc24c3bd775785cb9cb0e70695f77ce2512b3d7a8e`
-- ARMv7 SHA256 `56a110bf74688f4766e1319e375cdc23d61d4bbbe09534525d75eda5298d9c0d`
+- ARMv6 SHA256 `12ca836c4f43bf8a40a2fcc5c2a3d2269c1836a48820527f71882a7486aef5e9`
+- ARMv7 SHA256 `400c4d39e414cf657755d1962698bd7fb6142f60df923c6233945e14a26b7a32`
 - 也可以从 [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5-beta/SHA256SUMS.txt) 下载校验清单。
 
 3GS 和 iPad 共用 ARMv7 包。iPad 横屏使用分栏，竖屏使用单栏。
@@ -44,7 +44,7 @@
 
 ## 安装
 
-这两个 IPA 是未签名包：
+这两个 IPA 采用本地测试签名（application-identifier=local.adkatel.oldchat2）：
 
 - **ARMv6 + iPhone OS 2**：使用 [appinstall-ios2](https://github.com/ADkatel/appinstall-ios2) 完成 ad-hoc 签名与安装。
 - **其他组合（包括 ARMv7）**：使用对应设备与系统可用的越狱安装方式自行处理签名/安装；本仓库不包含 ARMv7 安装器。
