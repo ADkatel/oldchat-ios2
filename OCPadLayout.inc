@@ -210,6 +210,7 @@
 }
 - (void)layoutPadOverlay {
     if(!padSheet || !detailOverlay || !detailNavigation)return;
+    if(deferOverlayAttach)return;
     CGSize viewport=screen.bounds.size;
     BOOL split=[self splitPad] && login.hidden;
     OCDetailFrame bounds=OCDetailFrames(viewport.width,viewport.height,split);

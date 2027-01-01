@@ -1875,7 +1875,7 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     UIView *screen;
     UIView *startupCover;
     BOOL conversationTransition;
-    BOOL detailOverlay,overlayEntering,mediaScheduled;
+    BOOL detailOverlay,overlayEntering,deferOverlayAttach,mediaScheduled;
     CGFloat savedStorageOffset;
     NSMutableArray *bitmapOrder;
     NSUInteger bitmapBytes;
@@ -3832,6 +3832,7 @@ static NSArray *reportList(NSDictionary *reply,int index){
 }
 - (void)dismissDetailAnimated:(BOOL)animated {
     if(!detailNavigation) return;
+    deferOverlayAttach=NO;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(settleOverlay:) object:detailNavigation.view];
     if(inboxOpen){inboxOpen=NO;noticeDue=[NSDate timeIntervalSinceReferenceDate]+15;}
     if(slidingOut){
@@ -3972,14 +3973,17 @@ static NSArray *reportList(NSDictionary *reply,int index){
 #if OC_MODERN_SDK
         if(tabletLayout){
             padShade=[[UIView alloc] initWithFrame:screen.bounds];
-            [screen addSubview:padShade];
             page.backgroundColor=screen.backgroundColor;
             padSheet=[[[UIView alloc] initWithFrame:padShade.bounds] autorelease];
             padSheet.autoresizingMask=UIViewAutoresizingNone;padSheet.clipsToBounds=YES;
             [padShade addSubview:padSheet];
             page.autoresizingMask=UIViewAutoresizingNone;
             [padSheet addSubview:page];
-            [self layoutPadOverlay];
+            deferOverlayAttach=!transitioningPage && ocMotion && !changingMaster;
+            if(!deferOverlayAttach){
+                [screen addSubview:padShade];
+                [self layoutPadOverlay];
+            }
         }else
 #endif
         {
@@ -12778,6 +12782,18 @@ static UIImage *cardEmblem(NSString *art) {
 }
 - (void)commitConversationTransition {
     if(tabletLayout && detailOverlay)[self syncPadReturn];
+#if OC_MODERN_SDK
+    // An animated tablet overlay is deliberately kept out of the hierarchy
+    // until this commit transaction. beginLayerTransition already opened the
+    // CATransaction and attached the pane push; gluing padShade into padPane
+    // here makes the transition see the real old -> new pane change, exactly
+    // like opening a conversation. Attaching it earlier made CATransition
+    // snapshot the new detail on both sides and swallow the source page.
+    if(tabletLayout && detailOverlay && deferOverlayAttach && padShade && padSheet && detailNavigation){
+        deferOverlayAttach=NO;
+        [self layoutPadOverlay];
+    }
+#endif
     if(overlayEntering && transitioningPage && !conversationTransition) {
         overlayEntering=NO;
         [detailNavigation.view layoutIfNeeded];
