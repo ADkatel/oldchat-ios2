@@ -9,18 +9,18 @@ A native iPhone OS 2 OldChat client. Protocol and API references come from the p
 
 ## Download
 
-Current version: `0.5-beta`. Both packages use a local test signature (`application-identifier=local.adkatel.oldchat2`) and require a jailbroken device with an appropriate installation method.
+Current version: `0.5.1-beta`. Both packages use a local test signature (`application-identifier=local.adkatel.oldchat2`) and require a jailbroken device with an appropriate installation method.
 
 | Architecture | Devices | Minimum OS | Package |
 |---|---|---|---|
-| ARMv6 | iPhone 2G, iPhone 3G, iPod touch 1G, iPod touch 2G | iPhone OS 2.0 | [OldChat2-0.5-armv6-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5-beta/OldChat2-0.5-armv6-beta.ipa) |
-| ARMv7 | iPhone 3GS, iPhone 4, iPad 1 | iPhone OS 3.0 | [OldChat2-0.5-armv7-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5-beta/OldChat2-0.5-armv7-beta.ipa) |
+| ARMv6 | iPhone 2G, iPhone 3G, iPod touch 1G, iPod touch 2G | iPhone OS 2.0 | [OldChat2-0.5.1-armv6-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.1-beta/OldChat2-0.5.1-armv6-beta.ipa) |
+| ARMv7 | iPhone 3GS, iPhone 4, iPad 1 | iPhone OS 3.0 | [OldChat2-0.5.1-armv7-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.1-beta/OldChat2-0.5.1-armv7-beta.ipa) |
 
 Checksums:
 
-- ARMv6 SHA256 `12ca836c4f43bf8a40a2fcc5c2a3d2269c1836a48820527f71882a7486aef5e9`
-- ARMv7 SHA256 `400c4d39e414cf657755d1962698bd7fb6142f60df923c6233945e14a26b7a32`
-- Or download [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5-beta/SHA256SUMS.txt).
+- ARMv6 SHA256 `c54c5921e30f6a99089dcdfb6080a2a8018756bc5521068fe6952e38ddfb892f`
+- ARMv7 SHA256 `a963b77f5d46dc38c44c7e21acc86bced4fd2c58d4e89ed14c3b9d0dfdb5d5ac`
+- Or download [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.1-beta/SHA256SUMS.txt).
 
 Use the ARMv7 package for both supported phones and iPad. The iPad layout uses a sidebar in landscape and a single pane in portrait.
 
@@ -28,7 +28,7 @@ Only the **ARMv6 + iPhone OS 2** combination uses appinstall-ios2; other combina
 
 ## Verification status
 
-- Both 0.5 packages passed build, deployment-target and package-structure checks. Host tests cover history storage and migration, Moments, uploads, offline outbox and Lua runtime limits.
+- Both 0.5.1 packages passed build, deployment-target, package-structure and local application-identity checks. Host tests cover history storage and migration, Moments, uploads, offline outbox and Lua runtime limits.
 - iPhone OS 3.0 is the ARMv7 deployment target. On-device installation, network and UI regression checks remain the user's responsibility.
 - This is still a beta build; see the corresponding GitHub Release for details.
 

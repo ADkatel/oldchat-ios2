@@ -1436,10 +1436,23 @@ static id decodedThumb(NSData *data) {
 @property(nonatomic) BOOL quoteCap;
 @property(nonatomic) BOOL forwardInset;
 @property(nonatomic) BOOL outgoing;
+- (void)paintBubble;
 @end
 @implementation Bubble
 @synthesize outgoing,packet,quoteCap,forwardInset,underQuote,sticker,outlined;
-- (void)setOutlined:(BOOL)value { if(value!=outlined){outlined=value;[self setNeedsDisplay];} }
+- (void)setOutlined:(BOOL)value {
+    if(value==outlined)return;
+    outlined=value;[self setNeedsDisplay];
+    // A tier-0 bubble snapshot is a subview; do not let it cover the
+    // long-press outline or selection state. The native body takes over
+    // while outlined, then the snapshot returns.
+    UIImageView *snap=(UIImageView *)[self viewWithTag:220];
+    UILabel *body=(UILabel *)[self viewWithTag:203];
+    if(snap && body && snap.image){
+        snap.hidden=value;
+        body.hidden=!value;
+    }
+}
 - (void)setSticker:(BOOL)value { if(sticker!=value){sticker=value;[self setNeedsDisplay];} }
 - (void)setUnderQuote:(BOOL)value { if(underQuote!=value) { underQuote=value; [self setNeedsDisplay]; } }
 - (void)setPacket:(BOOL)value { if(packet!=value){packet=value;[self setNeedsDisplay];} }
@@ -1584,6 +1597,51 @@ static id decodedThumb(NSData *data) {
     } else [self paintBubble];
 }
 @end
+
+// Tier-0 bubble content snapshots. These cache only the static bubble shell
+// plus its text; sender, avatar, time, quote caps, voice progress, selection
+// marks and long-press outlines remain live UIKit views. The rendered pixels
+// are identical to the normal Bubble + UILabel path.
+static NSString *ocBubbleSnapshotKey(long long cid,long long seq,NSString *text,CGFloat width,CGFloat height,BOOL mine) {
+    if(cid<=0 || seq<=0 || ![text length] || width<=0 || height<=0)return nil;
+    NSData *data=[text dataUsingEncoding:NSUTF8StringEncoding];
+    if(!data)return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256([data bytes],(CC_LONG)[data length],digest);
+    static const char alphabet[]="0123456789abcdef";
+    char hex[CC_SHA256_DIGEST_LENGTH*2+1];
+    for(int i=0;i<CC_SHA256_DIGEST_LENGTH;i++){hex[2*i]=alphabet[digest[i]>>4];hex[2*i+1]=alphabet[digest[i]&15];}
+    hex[sizeof(hex)-1]=0;
+    return [NSString stringWithFormat:@"%lld:%lld:%d:%.0f:%.0f:%s",cid,seq,mine?1:0,width,height,hex];
+}
+static UIImage *ocRenderBubbleSnapshot(NSString *text,CGFloat width,CGFloat height,BOOL mine) {
+    if(![text length] || width<1 || width>320 || height<1 || height>400)return nil;
+    UIGraphicsBeginImageContext(CGSizeMake(width,height));
+    CGContextRef ctx=UIGraphicsGetCurrentContext();
+    if(!ctx){UIGraphicsEndImageContext();return nil;}
+    Bubble *shell=[[Bubble alloc] initWithFrame:CGRectMake(0,0,width,height)];
+    shell.backgroundColor=[UIColor clearColor];
+    shell.outgoing=mine;shell.outlined=NO;shell.sticker=NO;shell.packet=NO;
+    shell.quoteCap=NO;shell.forwardInset=NO;shell.underQuote=NO;
+    [shell paintBubble];
+    [shell release];
+    UILabel *body=[[UILabel alloc] initWithFrame:CGRectMake(0,0,width-31,height-20)];
+    body.font=[UIFont systemFontOfSize:16];
+    body.textColor=bubbleInk[mine] ?: [UIColor blackColor];
+    body.backgroundColor=[UIColor clearColor];
+    body.numberOfLines=0;
+    body.lineBreakMode=UILineBreakModeWordWrap;
+    body.textAlignment=UITextAlignmentLeft;
+    body.text=text;
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx,mine?12:20,8);
+    [body drawTextInRect:body.bounds];
+    CGContextRestoreGState(ctx);
+    [body release];
+    UIImage *image=UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return image;
+}
 
 #include "SyncPolicy.h"
 static BOOL ocOffline(id value) {
@@ -2049,6 +2107,15 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     NSMutableDictionary *bitmapCache;
     NSMutableSet *bitmapFailures;
     NSMutableDictionary *measureCache,*measureBackup,*pictureCache,*timeLabels;
+    NSMutableDictionary *rowGeometry;
+    long long rowGeometryChat,rowGeometryOwner;
+    BOOL rowGeometryEnglish,rowGeometryDirty,rowGeometryFlushScheduled;
+    NSMutableDictionary *bubbleSnapshots;
+    NSMutableArray *bubbleSnapshotOrder;
+    NSMutableSet *snapshotScanned;
+    NSUInteger bubbleSnapshotBytes;
+    long long snapshotWarmChat;
+    NSInteger snapshotWarmFrom,snapshotWarmTo,snapshotWarmCursor;
     NSMutableDictionary *avatarAttempted;
     NSUInteger mediaEpoch;
     NSTimeInterval lastThumbScan;
@@ -2173,6 +2240,15 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
 - (void)drainPending;
 - (BOOL)discardPendingFor:(NSNumber *)cid;
 - (void)request:(NSString *)method params:(NSDictionary *)params;
+- (void)loadRowGeometryForChat:(long long)cid;
+- (void)flushRowGeometry;
+- (void)scheduleRowGeometryFlush;
+- (void)discardRowGeometryForChat:(long long)cid;
+- (void)discardRowGeometryForCurrentAccount;
+- (void)scheduleBubbleSnapshotWarm;
+- (void)warmBubbleSnapshots;
+- (void)storeBubbleSnapshot:(UIImage *)image forKey:(NSString *)key;
+- (void)clearBubbleSnapshots;
 @end
 // Local metadata only, never included in the RPC parameters.
 static NSDictionary *recallMarker(NSDictionary *row,NSNumber *seq,long long actor) {
@@ -2289,6 +2365,12 @@ static NSDictionary *recallMarker(NSDictionary *row,NSNumber *seq,long long acto
     ocDeleteLegacyMeasures();
     presentationEpoch=1;
     measureCache=[[NSMutableDictionary alloc] init]; measureBackup=[[NSMutableDictionary alloc] init]; pictureCache=[[NSMutableDictionary alloc] init];
+    rowGeometry=[[NSMutableDictionary alloc] init];
+    rowGeometryOwner=0;rowGeometryChat=0;rowGeometryEnglish=OCEnglish;
+    bubbleSnapshots=[[NSMutableDictionary alloc] init];
+    bubbleSnapshotOrder=[[NSMutableArray alloc] init];
+    snapshotScanned=[[NSMutableSet alloc] init];
+    snapshotWarmChat=0;
     cacheRoot=[[OCDataRoot() stringByAppendingPathComponent:@"Library"] copy];
 
     profiles=[[NSMutableDictionary alloc] init];
@@ -4780,6 +4862,7 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
         if(history) {
             ocClearTextMeasures();
             [measureCache removeAllObjects];[measureBackup removeAllObjects];
+            [self discardRowGeometryForCurrentAccount];
         } else {
             [bitmapCache removeAllObjects]; [bitmapOrder removeAllObjects];bitmapBytes=0; [bitmapFailures removeAllObjects]; [avatarAttempted removeAllObjects];[unavailableThumbnails removeAllObjects];
             [self reloadTable];
@@ -6156,6 +6239,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
             [measureBackup removeObjectForKey:victim];
         }
     }
+    [self loadRowGeometryForChat:number(chat)];
     if([memberNames count])[self invalidateSenderPresentation];
     [memberNames removeAllObjects];
     [forwardPreviewCache removeAllObjects];
@@ -6364,6 +6448,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
         [bitmapCache removeAllObjects]; [bitmapOrder removeAllObjects]; bitmapBytes=0;
         [bitmapFailures removeAllObjects]; [pictureCache removeAllObjects]; [measureCache removeAllObjects]; [measureBackup removeAllObjects];
         ocClearTextMeasures();
+        [self discardRowGeometryForCurrentAccount];
         inboxOpen=inboxReadPending=inboxReadInFlight=NO;inboxReadFloor=0;++inboxGeneration;noticeDue=0;chatUnread=noticeUnread=0;badgeKnown=NO;[self discardFeed];[self stopPresence]; [token release]; token=nil;
         [profiles removeAllObjects]; [known removeAllObjects]; profilesPending=NO;
         [chatReturnMoments release]; chatReturnMoments=nil;
@@ -6504,6 +6589,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
         lastPaintRows=[rows count];lastPaintHits=layoutHits-startHits;lastPaintMisses=layoutMisses-startMisses;
         paintRows+=lastPaintRows;paintHits+=lastPaintHits;paintMisses+=lastPaintMisses;
         [self performSelector:@selector(settleOpeningAtLatest) withObject:nil afterDelay:.1];
+        [self scheduleBubbleSnapshotWarm];
     }else if(![rows count])table.tableHeaderView=nil;
     else needsLatest=YES;
     needsLatestCoverage=needsLatest;
@@ -6526,6 +6612,9 @@ static NSString *localEmojiName(NSData *data,long long account) {
         if(!key)continue;
         NSString *stringKey=[key stringValue];
         [measureCache removeObjectForKey:key];[measureCache removeObjectForKey:stringKey];
+        if(rowGeometry && [rowGeometry objectForKey:stringKey]){
+            [rowGeometry removeObjectForKey:stringKey];rowGeometryDirty=YES;[self scheduleRowGeometryFlush];
+        }
         [noticeCache removeObjectForKey:key];[noticeCache removeObjectForKey:stringKey];
         [forwardPreviewCache removeObjectForKey:key];[forwardPreviewCache removeObjectForKey:stringKey];
         [cardCache removeObjectForKey:key];[cardCache removeObjectForKey:stringKey];
@@ -6698,7 +6787,10 @@ static NSString *localEmojiName(NSData *data,long long account) {
     }
 }
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scroll {
-    if(scroll==table && chat && [rows count]){tailRect=CGRectZero;openingTail=NO;[self endMessagePress];}
+    if(scroll==table && chat){
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(warmBubbleSnapshots) object:nil];
+        if([rows count]){tailRect=CGRectZero;openingTail=NO;[self endMessagePress];}
+    }
     if(scroll==detailPage.tableView && showingSearch) [messageSearchInput resignFirstResponder];
     if(scroll==detailPage.tableView && [detailPage.title isEqual:OCT(@"群成员",@"Members")]) [memberSearch resignFirstResponder];
 }
@@ -6717,6 +6809,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
         [self collapseOlderInRecentRange];
         [self updateLatestControl];
         ocFlushScrollTiming();
+        if(chat)[self scheduleBubbleSnapshotWarm];
     }
 }
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scroll {
@@ -6725,6 +6818,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
         [self collapseOlderInRecentRange];
         [self updateLatestControl];
         ocFlushScrollTiming();
+        if(chat)[self scheduleBubbleSnapshotWarm];
     }
 }
 - (void)showOlderWindow {
@@ -7277,7 +7371,6 @@ static NSString *localEmojiName(NSData *data,long long account) {
     } else if([method isEqual:@"users.me"]) {
         [self storeAccountResult:r]; serviceRoleChecked=YES;
 #if OC_MODERN_SDK
-        if(padList && padSection==3)[self updatePadList:[self homeItems:3]];
 #endif
         NSDictionary *account=[r objectForKey:@"user"];
         [self saveCoinBalance:[r objectForKey:@"coin_balance"] ?: [account objectForKey:@"coin_balance"] ?: [r objectForKey:@"coins"] ?: [account objectForKey:@"coins"]];
@@ -7889,6 +7982,68 @@ static NSString *localEmojiName(NSData *data,long long account) {
     model->avatarMedia=avatar;
     model->presentationEpoch=presentationEpoch;
 }
+static NSString *ocRowGeometryPath(NSString *root,long long owner,long long cid,BOOL english) {
+    if(!root || owner<=0 || cid<=0)return nil;
+    return [root stringByAppendingPathComponent:[NSString stringWithFormat:@"layout-v1-%lld-%lld-%@.plist",owner,cid,english?@"en":@"zh"]];
+}
+- (void)flushRowGeometry {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(flushRowGeometry) object:nil];
+    rowGeometryFlushScheduled=NO;
+    if(!rowGeometryDirty || !rowGeometry || rowGeometryChat<=0 || rowGeometryOwner<=0)return;
+    NSString *path=ocRowGeometryPath(cacheRoot,rowGeometryOwner,rowGeometryChat,rowGeometryEnglish);
+    if(path && [rowGeometry writeToFile:path atomically:YES]){
+        chmod([path fileSystemRepresentation],0600);
+        rowGeometryDirty=NO;
+    }
+}
+- (void)scheduleRowGeometryFlush {
+    if(rowGeometryFlushScheduled)return;
+    rowGeometryFlushScheduled=YES;
+    [self performSelector:@selector(flushRowGeometry) withObject:nil afterDelay:1.2];
+}
+- (void)loadRowGeometryForChat:(long long)cid {
+    if(rowGeometry && rowGeometryChat==cid && rowGeometryOwner==uid && rowGeometryEnglish==OCEnglish)return;
+    [self flushRowGeometry];
+    [rowGeometry release];rowGeometry=nil;
+    rowGeometryChat=cid;rowGeometryOwner=uid;rowGeometryEnglish=OCEnglish;
+    rowGeometryDirty=NO;rowGeometryFlushScheduled=NO;
+    if(cid<=0 || uid<=0 || !cacheRoot)return;
+    NSDictionary *saved=[NSDictionary dictionaryWithContentsOfFile:ocRowGeometryPath(cacheRoot,uid,cid,OCEnglish)];
+    rowGeometry=[[NSMutableDictionary alloc] init];
+    if(![saved isKindOfClass:[NSDictionary class]])return;
+    for(id key in saved){
+        if([rowGeometry count]>=360)break;
+        id record=[saved objectForKey:key];
+        if(![key isKindOfClass:[NSString class]] || ![record isKindOfClass:[NSArray class]] || [record count]!=3)continue;
+        if(![[record objectAtIndex:0] isKindOfClass:[NSString class]] ||
+           ![[record objectAtIndex:1] isKindOfClass:[NSNumber class]] ||
+           ![[record objectAtIndex:2] isKindOfClass:[NSNumber class]])continue;
+        [rowGeometry setObject:record forKey:key];
+    }
+}
+- (void)discardRowGeometryForChat:(long long)cid {
+    if(cid<=0)return;
+    if(rowGeometryChat==cid){[rowGeometry removeAllObjects];rowGeometryDirty=NO;}
+    if(uid>0 && cacheRoot){
+        NSString *zh=ocRowGeometryPath(cacheRoot,uid,cid,NO),*en=ocRowGeometryPath(cacheRoot,uid,cid,YES);
+        if(zh)[[NSFileManager defaultManager] removeItemAtPath:zh error:NULL];
+        if(en)[[NSFileManager defaultManager] removeItemAtPath:en error:NULL];
+    }
+    [self clearBubbleSnapshots];
+}
+- (void)discardRowGeometryForCurrentAccount {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(flushRowGeometry) object:nil];
+    long long owner=rowGeometryOwner>0?rowGeometryOwner:uid;
+    if(owner>0 && cacheRoot){
+        NSString *prefix=[NSString stringWithFormat:@"layout-v1-%lld-",owner];
+        NSArray *files=[[NSFileManager defaultManager] contentsOfDirectoryAtPath:cacheRoot error:NULL];
+        for(NSString *name in files)
+            if([name hasPrefix:prefix])[[NSFileManager defaultManager] removeItemAtPath:[cacheRoot stringByAppendingPathComponent:name] error:NULL];
+    }
+    [rowGeometry release];rowGeometry=nil;
+    rowGeometryChat=0;rowGeometryOwner=0;rowGeometryDirty=NO;rowGeometryFlushScheduled=NO;
+    [self clearBubbleSnapshots];
+}
 - (OCMessageLayout *)layoutForMessage:(NSDictionary *)row {
     id key=[row objectForKey:@"seq"];
     OCMessageLayout *saved=key?[measureCache objectForKey:key]:nil;
@@ -7899,6 +8054,8 @@ static NSString *localEmojiName(NSData *data,long long account) {
     }
     NSTimeInterval missStart=[NSDate timeIntervalSinceReferenceDate];
     ++layoutMisses;
+    if(rowGeometryChat!=number(chat) || rowGeometryOwner!=uid || rowGeometryEnglish!=OCEnglish)
+        [self loadRowGeometryForChat:number(chat)];
     OCMessageLayout *model=[[[OCMessageLayout alloc] init] autorelease];
     model->source=[row retain];model->lastUse=layoutHits+layoutMisses;
     model->quote=[messageQuote(row,number(chat)) retain];
@@ -7928,7 +8085,27 @@ static NSString *localEmojiName(NSData *data,long long account) {
         static UIFont *font;
         if(!font)font=[[UIFont systemFontOfSize:16] retain];
         model->text=[readableEmoji(bodyText(row)) copy];
-        CGSize size=ocMeasuredTextSize(model->text,font,205);
+        NSString *signature=ocTextMeasureKey(model->text,font,205);
+        NSArray *geometry=(key && rowGeometry)?[rowGeometry objectForKey:[key description]]:nil;
+        CGSize size=CGSizeZero;BOOL geometryHit=NO;
+        if(signature && [geometry isKindOfClass:[NSArray class]] && [geometry count]==3 &&
+           [[geometry objectAtIndex:0] isEqual:signature]){
+            CGFloat w=[[geometry objectAtIndex:1] floatValue],h=[[geometry objectAtIndex:2] floatValue];
+            if(w>=0 && w<=206 && h>=0 && h<=1000){size=CGSizeMake(w,h);geometryHit=YES;}
+        }
+        if(!geometryHit){
+            size=ocMeasuredTextSize(model->text,font,205);
+            if(signature && key && rowGeometry){
+                if([rowGeometry count]>=360){
+                    NSMutableArray *batch=[NSMutableArray arrayWithCapacity:40];
+                    for(id old in rowGeometry){[batch addObject:old];if([batch count]>=40)break;}
+                    for(id old in batch)[rowGeometry removeObjectForKey:old];
+                }
+                [rowGeometry setObject:[NSArray arrayWithObjects:signature,[NSNumber numberWithFloat:size.width],[NSNumber numberWithFloat:size.height],nil]
+                                forKey:[key description]];
+                rowGeometryDirty=YES;[self scheduleRowGeometryFlush];
+            }
+        }
         model->size=CGSizeMake(MIN(205,ceil(size.width)),size.height);
     }
     // Cache the sender presentation with the row so scrolling only flips
@@ -7952,6 +8129,103 @@ static NSString *localEmojiName(NSData *data,long long account) {
     layoutMissTimed++;layoutMissTotalMS+=missMS;
     if(missMS>layoutMissPeakMS)layoutMissPeakMS=missMS;
     return model;
+}
+- (void)clearBubbleSnapshots {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(warmBubbleSnapshots) object:nil];
+    // Visible cells must not keep a stale pixel copy after a palette change,
+    // memory warning or history clear. They fall back to the live labels now.
+    for(UITableViewCell *cell in [table visibleCells]){
+        UIView *container=[cell.contentView viewWithTag:101];
+        UIView *bubble=[container viewWithTag:202];
+        UIImageView *snap=(UIImageView *)[bubble viewWithTag:220];
+        UILabel *body=(UILabel *)[bubble viewWithTag:203];
+        if(!snap || !snap.image)continue;
+        snap.image=nil;snap.hidden=YES;
+        if(body)body.hidden=NO;
+    }
+    [bubbleSnapshots removeAllObjects];
+    [bubbleSnapshotOrder removeAllObjects];
+    [snapshotScanned removeAllObjects];
+    bubbleSnapshotBytes=0;
+    snapshotWarmChat=0;snapshotWarmFrom=snapshotWarmTo=snapshotWarmCursor=0;
+}
+- (void)storeBubbleSnapshot:(UIImage *)image forKey:(NSString *)key {
+    if(!image || !key)return;
+    if(!bubbleSnapshots)bubbleSnapshots=[[NSMutableDictionary alloc] init];
+    if(!bubbleSnapshotOrder)bubbleSnapshotOrder=[[NSMutableArray alloc] init];
+    if(!snapshotScanned)snapshotScanned=[[NSMutableSet alloc] init];
+    if([bubbleSnapshots objectForKey:key]){
+        [bubbleSnapshotOrder removeObject:key];
+        [bubbleSnapshotOrder addObject:key];
+        return;
+    }
+    NSUInteger bytes=(NSUInteger)MAX(1.0,image.size.width*image.size.height*4.0);
+    while([bubbleSnapshotOrder count] && ([bubbleSnapshotOrder count]>=20 || bubbleSnapshotBytes+bytes>2*1024*1024)){
+        NSString *victim=[bubbleSnapshotOrder objectAtIndex:0];
+        UIImage *old=[bubbleSnapshots objectForKey:victim];
+        if(old){
+            NSUInteger oldBytes=(NSUInteger)MAX(1.0,old.size.width*old.size.height*4.0);
+            bubbleSnapshotBytes=oldBytes>bubbleSnapshotBytes?0:bubbleSnapshotBytes-oldBytes;
+        }
+        [bubbleSnapshots removeObjectForKey:victim];
+        [bubbleSnapshotOrder removeObjectAtIndex:0];
+    }
+    [bubbleSnapshots setObject:image forKey:key];
+    [bubbleSnapshotOrder addObject:key];
+    bubbleSnapshotBytes+=bytes;
+}
+- (void)scheduleBubbleSnapshotWarm {
+    if(devicePolicy.tier!=0 || !chat)return;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(warmBubbleSnapshots) object:nil];
+    [self performSelector:@selector(warmBubbleSnapshots) withObject:nil afterDelay:.12];
+}
+- (void)warmBubbleSnapshots {
+    if(devicePolicy.tier!=0 || !chat || !uiReady || transitioningPage || detailNavigation || leavingChat)return;
+    if(!table || table.dragging || table.decelerating || ![rows count])return;
+    NSArray *visible=[table indexPathsForVisibleRows];
+    if(![visible count])return;
+    NSInteger first=NSIntegerMax,last=-1;
+    for(NSIndexPath *path in visible){
+        if(path.row<first)first=path.row;
+        if(path.row>last)last=path.row;
+    }
+    if(last<0)return;
+    long long cid=number(chat);
+    NSInteger from=MAX(0,first-8),to=MIN((NSInteger)[rows count]-1,last+8);
+    if(snapshotWarmChat!=cid || snapshotWarmFrom!=from || snapshotWarmTo!=to){
+        snapshotWarmChat=cid;snapshotWarmFrom=from;snapshotWarmTo=to;snapshotWarmCursor=from;
+    }
+    if(snapshotWarmCursor<from)snapshotWarmCursor=from;
+    if(snapshotWarmCursor>to)return;
+    if(!bubbleSnapshots)bubbleSnapshots=[[NSMutableDictionary alloc] init];
+    if(!snapshotScanned)snapshotScanned=[[NSMutableSet alloc] init];
+    NSInteger index=snapshotWarmCursor,examined=0,created=0;
+    while(index<=to && examined<8 && created<2){
+        examined++;
+        NSDictionary *row=[rows objectAtIndex:index];
+        if([self minuteAtRow:index]<0 || [self isSystemNotice:row]){index++;continue;}
+        OCMessageLayout *layout=[self layoutForMessage:row];
+        BOOL simple=layout && layout->text && !layout->quote && !layout->video && !layout->photo &&
+                    !layout->file && !layout->card && !layout->forward && layout->kind!=3;
+        if(!simple){index++;continue;}
+        CGFloat width=MAX(49,ceil(layout->size.width)+34),height=layout->size.height+21;
+        long long seq=number([row objectForKey:@"seq"]);
+        NSString *key=ocBubbleSnapshotKey(cid,seq,layout->text,width,height,layout->mine);
+        if(key && ![snapshotScanned containsObject:key]){
+            [snapshotScanned addObject:key];
+            if([snapshotScanned count]>1200)[snapshotScanned removeAllObjects];
+            if(![bubbleSnapshots objectForKey:key]){
+                if(!bubbleSnapshotOrder)bubbleSnapshotOrder=[[NSMutableArray alloc] init];
+                UIImage *image=ocRenderBubbleSnapshot(layout->text,width,height,layout->mine);
+                if(image)[self storeBubbleSnapshot:image forKey:key];
+                created++;
+            }
+        }
+        index++;
+    }
+    snapshotWarmCursor=index;
+    if(index<=to && snapshotWarmChat==cid)
+        [self performSelector:@selector(warmBubbleSnapshots) withObject:nil afterDelay:.03];
 }
 - (CGSize)sizeFor:(NSDictionary *)row { return [self layoutForMessage:row]->size; }
 - (long long)minuteAtRow:(NSUInteger)index {
@@ -8682,6 +8956,35 @@ static NSString *localEmojiName(NSData *data,long long account) {
         } else if(!movie && !voiceMessage){
             if(!layout->text && !body.hidden)layout->text=[readableEmoji(bodyText(row)) copy];
             if(body.text!=layout->text && ![body.text isEqual:layout->text]) body.text=layout->text;
+        }
+        BOOL simpleText=!voiceMessage && !movie && !photo && !hasCard && !hasForward && !hasPacket &&
+                        !hasFile && !hasMini && !quote && !layout->quote && layout->text && layout->kind!=3;
+        UIImageView *snapshotView=(UIImageView *)[bubble viewWithTag:220];
+        if(simpleText){
+            long long seq=number([row objectForKey:@"seq"]);
+            NSString *snapshotKey=ocBubbleSnapshotKey(number(chat),seq,layout->text,width,targetFrame.size.height,mine);
+            UIImage *snapshot=snapshotKey&&bubbleSnapshots?[bubbleSnapshots objectForKey:snapshotKey]:nil;
+            if(snapshot && !snapshotView){
+                snapshotView=[[[UIImageView alloc] initWithFrame:bubble.bounds] autorelease];
+                snapshotView.tag=220;
+                snapshotView.userInteractionEnabled=NO;
+                snapshotView.backgroundColor=[UIColor clearColor];
+                snapshotView.contentMode=UIViewContentModeScaleToFill;
+                [bubble addSubview:snapshotView];
+            }
+            if(snapshot){
+                snapshotView.image=snapshot;
+                snapshotView.frame=bubble.bounds;
+                snapshotView.hidden=bubble.outlined;
+                body.hidden=!bubble.outlined;
+            }else{
+                snapshotView.image=nil;
+                snapshotView.hidden=YES;
+                body.hidden=NO;
+            }
+        }else if(snapshotView){
+            snapshotView.hidden=YES;
+            snapshotView.image=nil;
         }
         [self bindSelectionMark:cell row:row];
     }
@@ -10249,10 +10552,22 @@ static NSDictionary *validFeed(NSDictionary *cache){
 }
 - (void)saveCoinBalance:(id)balance {
     if(!balance || balance==[NSNull null] || ![balance respondsToSelector:@selector(longLongValue)]) return;
+    id previous=[meProfile objectForKey:@"coin_balance"];
+    long long value=number(balance);
+    BOOL changed=!previous || number(previous)!=value;
     NSMutableDictionary *updated=[NSMutableDictionary dictionaryWithDictionary:meProfile ?: [NSDictionary dictionary]];
-    [updated setObject:[NSNumber numberWithLongLong:number(balance)] forKey:@"coin_balance"];
+    [updated setObject:[NSNumber numberWithLongLong:value] forKey:@"coin_balance"];
     [meProfile release]; meProfile=[updated copy];
     saveCache(meProfile,[cacheRoot stringByAppendingPathComponent:[NSString stringWithFormat:@"me-%lld.plist",uid]]);
+    if(changed){
+        if(!chat && section==3 && uiReady){
+            [rows setArray:[self homeItems:3]];
+            [table reloadData];
+        }
+#if OC_MODERN_SDK
+        if(padList && padSection==3)[self updatePadList:[self homeItems:3]];
+#endif
+    }
 }
 - (void)syncMyProfileCache {
     if(!token || uid<=0 || !meProfile) return;
@@ -10510,6 +10825,7 @@ static NSDictionary *validFeed(NSDictionary *cache){
     }
     if([method isEqual:@"local.clearHistory"]) {
         ocClearTextMeasures();
+        [self discardRowGeometryForChat:number([params objectForKey:@"chat_id"])];
         [measureBackup removeObjectForKey:[NSNumber numberWithLongLong:number([params objectForKey:@"chat_id"])]];
         if(layoutChat==number([params objectForKey:@"chat_id"]))[measureCache removeAllObjects];
         [self setHiddenPreview:nil forChat:[params objectForKey:@"chat_id"]];
@@ -10536,6 +10852,7 @@ static NSDictionary *validFeed(NSDictionary *cache){
     BOOL membershipEnded=[method isEqual:@"chats.dissolve"] || [method isEqual:@"chats.leave"];
     if([method isEqual:@"local.clearDialog"] || membershipEnded) {
         ocClearTextMeasures();
+        [self discardRowGeometryForChat:number([params objectForKey:@"chat_id"])];
         [measureBackup removeObjectForKey:[NSNumber numberWithLongLong:number([params objectForKey:@"chat_id"])]];
         if(layoutChat==number([params objectForKey:@"chat_id"]))[measureCache removeAllObjects];
         [self discardPendingFor:[params objectForKey:@"chat_id"]];
@@ -12412,9 +12729,6 @@ static UIImage *cardEmblem(NSString *art) {
     // Closing the expanded root reveals the master and the empty pane
     // together. Child pops remain confined to the detail column.
     if(transitioningPage || (!view.window && view!=window)) return;
-    if(overlayEntering && detailOverlay && entering && view==detailNavigation.view && tabletLayout){
-        overlayEntering=NO;view=[self conversationHost];
-    }
     if(overlayEntering && detailOverlay && entering && view==detailNavigation.view) {
         [self stopListMotion:table];
         transitioningPage=YES;
@@ -12604,6 +12918,7 @@ static UIImage *cardEmblem(NSString *art) {
     bar.tintColor=barPalette;
     if(chat)table.backgroundColor=chatPalette;
     [measureCache removeAllObjects];[measureBackup removeAllObjects];
+    [self clearBubbleSnapshots];
     detailNavigation.navigationBar.tintColor=bar.tintColor;
 }
 - (void)restoreSync {
@@ -13176,9 +13491,10 @@ static UIImage *cardEmblem(NSString *art) {
             contactAlphabetIndex=[*letters retain];
         }
     }
-    [table reloadData];
-    if(chat) [table layoutIfNeeded];
-}
+  [table reloadData];
+  if(chat) [table layoutIfNeeded];
+  if(chat) [self scheduleBubbleSnapshotWarm];
+  }
 - (void)liveTip:(NSArray *)tip {
     if([tip objectAtIndex:0]!=livePresence || !active || !chat || ![chat isEqual:[tip objectAtIndex:1]])return;
     long long seq=number([tip objectAtIndex:2]);
@@ -13343,6 +13659,9 @@ static UIImage *cardEmblem(NSString *art) {
     [bitmapCache removeAllObjects]; [bitmapOrder removeAllObjects];bitmapBytes=0; [bitmapFailures removeAllObjects];
     [mediaLinks removeAllObjects]; [pictureCache removeAllObjects]; [measureCache removeAllObjects]; [measureBackup removeAllObjects];
     ocClearTextMeasures();
+    // Keep the small persisted row geometry; snapshots are pure derived pixels.
+    [self flushRowGeometry];
+    [self clearBubbleSnapshots];
 }
 - (void)persistPendingProfiles {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(flushDeferredProfiles) object:nil];
@@ -13352,12 +13671,13 @@ static UIImage *cardEmblem(NSString *art) {
 - (void)applicationDidEnterBackground:(UIApplication *)app {
     [self persistPendingProfiles];
     ocFlushTextMeasures();
+    [self flushRowGeometry];
     ocFlushEmojiProbe();
     ocFlushScrollTiming();
     [self stopPresence];
 }
 #endif
-- (void)applicationWillTerminate:(UIApplication *)app { [self persistPendingProfiles]; ocFlushTextMeasures(); ocFlushEmojiProbe(); ocFlushScrollTiming(); [self abortVoice]; [self stopPresence]; [timer invalidate]; }
+- (void)applicationWillTerminate:(UIApplication *)app { [self persistPendingProfiles]; ocFlushTextMeasures(); [self flushRowGeometry]; ocFlushEmojiProbe(); ocFlushScrollTiming(); [self abortVoice]; [self stopPresence]; [timer invalidate]; }
 @end
 int main(int argc,char **argv) {
     NSAutoreleasePool *pool=[[NSAutoreleasePool alloc] init];
