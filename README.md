@@ -9,18 +9,18 @@
 
 ## 下载
 
-当前版本：`0.5.1-beta`。两个包均为本地测试签名 IPA（application-identifier=local.adkatel.oldchat2），需要越狱设备及对应的安装方式。
+当前版本：`0.5.2-beta`。两个包均为本地测试签名 IPA（application-identifier=local.adkatel.oldchat2），需要越狱设备及对应的安装方式。
 
 | 架构 | 适用设备 | 最低系统 | 安装包 |
 |---|---|---|---|
-| ARMv6 | iPhone 2G、iPhone 3G、iPod touch 1G、iPod touch 2G | iPhone OS 2.0 | [OldChat2-0.5.1-armv6-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.1-beta/OldChat2-0.5.1-armv6-beta.ipa) |
-| ARMv7 | iPhone 3GS, iPhone 4, iPad 1 | iPhone OS 3.0 | [OldChat2-0.5.1-armv7-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.1-beta/OldChat2-0.5.1-armv7-beta.ipa) |
+| ARMv6 | iPhone 2G、iPhone 3G、iPod touch 1G、iPod touch 2G | iPhone OS 2.0 | [OldChat2-0.5.2-armv6-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.2-beta/OldChat2-0.5.2-armv6-beta.ipa) |
+| ARMv7 | iPhone 3GS, iPhone 4, iPad 1 | iPhone OS 3.0 | [OldChat2-0.5.2-armv7-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.2-beta/OldChat2-0.5.2-armv7-beta.ipa) |
 
 校验：
 
-- ARMv6 SHA256 `c54c5921e30f6a99089dcdfb6080a2a8018756bc5521068fe6952e38ddfb892f`
-- ARMv7 SHA256 `a963b77f5d46dc38c44c7e21acc86bced4fd2c58d4e89ed14c3b9d0dfdb5d5ac`
-- 也可以从 [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.1-beta/SHA256SUMS.txt) 下载校验清单。
+- ARMv6 SHA256 `b1155f9fdcaa029232e9a67531fbac15ba71c655085bebbbae4ddbce70185a0f`
+- ARMv7 SHA256 `c1486e81b0ca997075fe8f7d774f1315f0da9176f425faa559c87aa13cc5b8a2`
+- 也可以从 [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.2-beta/SHA256SUMS.txt) 下载校验清单。
 
 3GS 和 iPad 共用 ARMv7 包。iPad 横屏使用分栏，竖屏使用单栏。
 
@@ -28,7 +28,7 @@
 
 ## 当前验证状态
 
-- 0.5.1 两个包已通过构建、部署目标、包结构与本地应用身份校验；主机测试覆盖历史存储与迁移、动态、上传、离线待发和 Lua 运行时预算。
+- 0.5.2 两个包已通过构建、部署目标、包结构与本地应用身份校验；主机测试覆盖历史存储与迁移、动态、上传、离线待发和 Lua 运行时预算。
 - iPhone OS 3.0 是 ARMv7 的构建下限；真机安装、网络与界面回归仍由使用者在对应设备上验证。
 - 本版本仍为测试版，详细说明见对应的 GitHub Release 页面。
 

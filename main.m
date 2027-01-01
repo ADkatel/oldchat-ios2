@@ -12729,6 +12729,9 @@ static UIImage *cardEmblem(NSString *art) {
     // Closing the expanded root reveals the master and the empty pane
     // together. Child pops remain confined to the detail column.
     if(transitioningPage || (!view.window && view!=window)) return;
+    if(overlayEntering && detailOverlay && entering && view==detailNavigation.view && tabletLayout){
+        overlayEntering=NO;view=[self conversationHost];
+    }
     if(overlayEntering && detailOverlay && entering && view==detailNavigation.view) {
         [self stopListMotion:table];
         transitioningPage=YES;
