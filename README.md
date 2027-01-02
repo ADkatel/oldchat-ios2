@@ -2,7 +2,7 @@
 
 [English](README.en.md) · [下载 1.0](https://github.com/ADkatel/oldchat-ios2/releases/tag/v1.0.0) · [反馈问题](https://github.com/ADkatel/oldchat-ios2/issues)
 
-在旧款 iPhone 上读群消息，在 iPhone 4 上发照片，在第一代 iPad 上一边翻会话、一边看朋友圈。旧聊是一款用 Objective-C 和同期 UIKit 编写的**非官方社区客户端**，连接[旧聊](https://oc.mcl0.cn/)服务，支持简体中文和英文。
+本项目是面向早期 iPhone、iPod touch 和 iPad 的[旧聊](https://oc.mcl0.cn/)非官方客户端。支持私聊、群聊、文件传输和朋友圈，提供简体中文和英文界面。
 
 ## 选择安装包
 
@@ -28,8 +28,6 @@
 | ![iPhone 4 消息列表](screenshots/iphone-messages.png) | ![iPhone 4 通讯录](screenshots/iphone-contacts.png) | ![iPhone 4 个人页](screenshots/iphone-profile.png) |
 
 ![iPad 横屏分栏，左侧会话列表，右侧群聊与引用回复](screenshots/ipad-chat.png)
-
-截图来自 iPhone 4 和第一代 iPad。姓名、账号、消息等私人文字已用 X 替换，头像保留。不同系统的控件和可用功能会有差异。
 
 ## 聊天与查找
 
@@ -87,6 +85,6 @@ python3 verify_package.py armv7 OldChat2-armv7.ipa
 
 ## 项目与许可
 
-感谢[旧聊官网](https://oc.mcl0.cn/)、[接口文档](https://oc.mcl0.cn/api-docs)维护者和参与实机反馈的社区成员。较新设备可参考[旧聊 iOS 12 分支](https://github.com/ningweb1145/oldchat-ios/tree/ios12)。本移植由 ADkatel 维护，部分代码和文档由 AI 工具辅助完成。
+感谢[旧聊官网](https://oc.mcl0.cn/)、[接口文档](https://oc.mcl0.cn/api-docs)维护者和参与实机反馈的社区成员。较新设备可参考[旧聊 iOS 12 分支](https://github.com/ningweb1145/oldchat-ios/tree/ios12)。本项目由 ADkatel 维护。
 
 [MIT 许可证](LICENSE) · [Monocypher](vendor/LICENCE.md) · [cJSON](vendor/LICENSE) · [Lua 5.4](vendor/lua54/)

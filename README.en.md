@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [Download 1.0](https://github.com/ADkatel/oldchat-ios2/releases/tag/v1.0.0) · [Report an issue](https://github.com/ADkatel/oldchat-ios2/issues)
 
-Read a group conversation on an early iPhone, share a photo from an iPhone 4, or browse Moments beside your conversation list on a first-generation iPad. This **unofficial community client** connects to [OldChat](https://oc.mcl0.cn/) using Objective-C and the UIKit controls shipped with these devices. The interface is available in English and Simplified Chinese.
+This unofficial [OldChat](https://oc.mcl0.cn/) client for early iPhone, iPod touch and iPad models supports direct and group messaging, file sharing and Moments. The interface is available in English and Simplified Chinese.
 
 ## Choose your download
 
@@ -28,8 +28,6 @@ Both IPAs are locally signed and require a jailbroken device with a compatible i
 | ![Conversation list on iPhone 4](screenshots/iphone-messages.png) | ![Contact index on iPhone 4](screenshots/iphone-contacts.png) | ![Account and settings on iPhone 4](screenshots/iphone-profile.png) |
 
 ![Group chat and quoted replies beside the conversation list on iPad](screenshots/ipad-chat.png)
-
-Captured on an iPhone 4 and a first-generation iPad. Xs replace names, account details and private text. Avatars are unchanged. Controls and available features vary by system version.
 
 ## Conversations and search
 
@@ -87,6 +85,6 @@ For one target, run `bash build.sh ios2` or `bash build.sh armv7`. The outputs h
 
 ## Credits and licensing
 
-Thanks to the [OldChat team](https://oc.mcl0.cn/), the maintainers of its [API documentation](https://oc.mcl0.cn/api-docs) and the community members who provided device feedback. For newer hardware, see the [iOS 12 branch](https://github.com/ningweb1145/oldchat-ios/tree/ios12). ADkatel maintains this port with AI assistance for parts of the code and documentation.
+Thanks to the [OldChat team](https://oc.mcl0.cn/), the maintainers of its [API documentation](https://oc.mcl0.cn/api-docs) and the community members who provided device feedback. For newer hardware, see the [iOS 12 branch](https://github.com/ningweb1145/oldchat-ios/tree/ios12). ADkatel maintains this project.
 
 [MIT license](LICENSE) · [Monocypher](vendor/LICENCE.md) · [cJSON](vendor/LICENSE) · [Lua 5.4](vendor/lua54/)
