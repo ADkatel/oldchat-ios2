@@ -1,4 +1,6 @@
 #import "Wire.h"
+#include "SyncPolicy.h"
+#include <math.h>
 #import "OCPlatform.h"
 #define OCT(c,e) (OCStoredEnglish()?(e):(c))
 #include "vendor/monocypher.h"
@@ -7,6 +9,17 @@
 #include <stdio.h>
 
 typedef unsigned char Byte8;
+static unsigned ocNetStats[OCNetCount];
+void OCNetAdd(OCNetCounter which,unsigned amount){
+    @synchronized([Wire class]){ocNetStats[which]+=amount;}
+}
+NSString *OCNetSummary(void){
+    unsigned stats[OCNetCount];
+    @synchronized([Wire class]){memcpy(stats,ocNetStats,sizeof(stats));}
+    return [NSString stringWithFormat:@"pages=%u want=%u urlRPC=%u urlItems=%u thumbGET=%u origGET=%u storeGET=%u emptyPage=%u badPage=%u",
+        stats[OCNetDialogs],stats[OCNetMediaWanted],stats[OCNetMediaRPC],stats[OCNetMediaItems],
+        stats[OCNetThumbGET],stats[OCNetOrigGET],stats[OCNetStoreGET],stats[OCNetEmptyPage],stats[OCNetInvalidPage]];
+}
 static void require(BOOL ok, NSString *message) {
     if (!ok) [NSException raise:@"OldChat" format:@"%@",message];
 }
@@ -142,6 +155,37 @@ static BOOL admitMedia(NSArray *items,NSUInteger count,BOOL preview,NSTimeInterv
         return YES;
     }
 }
+// Shared deadline across UI, poll and media channels. Retain no credentials.
+// Called with nil to check, empty string on success or the RPC error on failure.
+static NSMutableDictionary *methodWaits;
+static void methodGate(NSString *method,NSString *outcome){
+    NSString *key=[method isEqual:@"moments.user"]?@"moments.feed":method;
+    @synchronized([Wire class]){
+        NSTimeInterval now=[NSDate timeIntervalSinceReferenceDate];
+        NSArray *old=[methodWaits objectForKey:key];
+        double left=[[old objectAtIndex:0] doubleValue]-now;
+        if(left>86400)left=0;
+        if(!outcome){
+            if(left>0)[NSException raise:@"OldChat" format:@"FLOOD_WAIT_%d",(int)ceil(left)];
+            return;
+        }
+        if(![outcome length]){
+            if(old && left<=0)[methodWaits removeObjectForKey:key];
+            return;
+        }
+        BOOL flood=[outcome hasPrefix:@"FLOOD_WAIT_"];
+        if(!flood && ![outcome isEqual:@"RATE_LIMITED"] && ![outcome isEqual:@"CACHE_REUSE_REQUIRED"])return;
+        unsigned count=MIN(4U,[[old objectAtIndex:1] unsignedIntValue]+1);
+        int minimum=flood?(int)MIN(86400,MAX(0,[[outcome substringFromIndex:11] longLongValue])):0;
+        double deadline=now+MAX(left,ocRetrySeconds(count,minimum));
+        if(!methodWaits)methodWaits=[[NSMutableDictionary alloc] init];
+        [methodWaits setObject:[NSArray arrayWithObjects:[NSNumber numberWithDouble:deadline],[NSNumber numberWithUnsignedInt:count],nil] forKey:key];
+    }
+}
+@interface Wire (InternalRPC)
+- (NSDictionary *)ocRawCall:(NSString *)method params:(NSDictionary *)params token:(NSString *)token;
+@end
+#import "OCMediaRequests.h"
 @implementation Wire
 + (BOOL)canLoadThumbnails:(NSUInteger)count {
     return admitMedia(nil,count,YES,[NSDate timeIntervalSinceReferenceDate]);
@@ -230,28 +274,48 @@ static BOOL admitMedia(NSArray *items,NSUInteger count,BOOL preview,NSTimeInterv
     return dict;
 }
 - (NSDictionary *)call:(NSString *)method params:(NSDictionary *)params token:(NSString *)token {
-    @synchronized(self) {
     if([method isEqual:@"media.getUrls"]){
-        NSArray *items=[params objectForKey:@"items"];
-        require(admitMedia(items,[items count],NO,[NSDate timeIntervalSinceReferenceDate]),OCT(@"媒体请求频繁，请稍后重试",@"Media limit reached. Try again shortly."));
+        id items=[params objectForKey:@"items"];
+        if([items isKindOfClass:[NSArray class]])OCNetAdd(OCNetMediaWanted,(unsigned)[items count]);
+        return OCResolveMedia(self,params,token);
     }
-    if([NSDate timeIntervalSinceReferenceDate]>=until) [self handshake];
-    cJSON *root=cJSON_CreateObject();
-    cJSON *calls=cJSON_AddArrayToObject(root,"calls");
-    cJSON *call=cJSON_CreateObject();
-    cJSON_AddItemToArray(calls,call);
-    cJSON_AddNumberToObject(call,"id",1);
-    cJSON_AddStringToObject(call,"m",[method UTF8String]);
-    cJSON_AddItemToObject(call,"p",encodeValue(params));
-    if([token length]) cJSON_AddStringToObject(root,"token",[token UTF8String]);
-    NSDictionary *dict=[self liveEvent:post([self sealRoot:root])];
-    id results=[dict objectForKey:@"results"];
-    id result=[results isKindOfClass:[NSArray class]] && [results count] ? [results objectAtIndex:0] : dict;
-    require([result isKindOfClass:[NSDictionary class]],OCT(@"响应格式错误",@"Invalid response"));
-    require([[result objectForKey:@"ok"] boolValue],[[result objectForKey:@"err"] description] ?: OCT(@"请求失败",@"Request failed"));
-    id value=[result objectForKey:@"r"];
-    if([value isKindOfClass:[NSArray class]]) return [NSDictionary dictionaryWithObject:value forKey:@"items"];
-    return [value isKindOfClass:[NSDictionary class]] ? value : [NSDictionary dictionary];
+    return [self ocRawCall:method params:params token:token];
+}
+- (NSDictionary *)ocRawCall:(NSString *)method params:(NSDictionary *)params token:(NSString *)token {
+    @synchronized(self) {
+        methodGate(method,nil);
+        @try {
+            if([method isEqual:@"media.getUrls"]){
+                NSArray *items=[params objectForKey:@"items"];
+                require(admitMedia(items,[items count],NO,[NSDate timeIntervalSinceReferenceDate]),OCT(@"媒体请求频繁，请稍后重试",@"Media limit reached. Try again shortly."));
+            }
+            if([NSDate timeIntervalSinceReferenceDate]>=until) [self handshake];
+            cJSON *root=cJSON_CreateObject();
+            cJSON *calls=cJSON_AddArrayToObject(root,"calls");
+            cJSON *call=cJSON_CreateObject();
+            cJSON_AddItemToArray(calls,call);
+            cJSON_AddNumberToObject(call,"id",1);
+            cJSON_AddStringToObject(call,"m",[method UTF8String]);
+            cJSON_AddItemToObject(call,"p",encodeValue(params));
+            if([token length]) cJSON_AddStringToObject(root,"token",[token UTF8String]);
+            if([method isEqual:@"dialogs.get"])OCNetAdd(OCNetDialogs,1);
+            if([method isEqual:@"media.getUrls"]){
+                OCNetAdd(OCNetMediaRPC,1);
+                OCNetAdd(OCNetMediaItems,(unsigned)[[params objectForKey:@"items"] count]);
+            }
+            NSDictionary *dict=[self liveEvent:post([self sealRoot:root])];
+            id results=[dict objectForKey:@"results"];
+            id result=[results isKindOfClass:[NSArray class]] && [results count] ? [results objectAtIndex:0] : dict;
+            require([result isKindOfClass:[NSDictionary class]],OCT(@"响应格式错误",@"Invalid response"));
+            require([[result objectForKey:@"ok"] boolValue],[[result objectForKey:@"err"] description] ?: OCT(@"请求失败",@"Request failed"));
+            methodGate(method,@"");
+            id value=[result objectForKey:@"r"];
+            if([value isKindOfClass:[NSArray class]]) return [NSDictionary dictionaryWithObject:value forKey:@"items"];
+            return [value isKindOfClass:[NSDictionary class]] ? value : [NSDictionary dictionary];
+        } @catch(NSException *exception){
+            methodGate(method,[exception reason] ?: @"RPC_ERROR");
+            @throw;
+        }
     }
 }
 - (void)dealloc {

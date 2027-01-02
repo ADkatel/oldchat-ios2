@@ -1,6 +1,10 @@
 // Pure foreground scheduling policy. Seconds, not milliseconds.
 #ifndef OC_SYNC_POLICY
 #define OC_SYNC_POLICY
+static inline int OCHistoryReadMatches(unsigned long generation,unsigned long epoch,
+        long long deliveredGeneration,long long deliveredEpoch){
+    return deliveredGeneration==generation && deliveredEpoch==epoch;
+}
 static inline int ocPollSeconds(int visibleGroup, double idle) {
     if (!visibleGroup || idle < 0 || idle >= 90) return 25;
     return idle < 30 ? 6 : 12;

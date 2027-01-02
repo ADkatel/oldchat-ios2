@@ -1,17 +1,28 @@
 static NSNumber *pendingID(void){
-    return [NSNumber numberWithUnsignedInt:1+arc4random()%2147483647];
+    // A 64-bit NSNumber with 48 random bits. At most 15 decimal digits:
+    // exact in the legacy JSON double codec, including its %.15g formatter.
+    long long rid;
+    do {rid=((long long)(arc4random() & 0xffffU)<<32) | (long long)arc4random();} while(!rid);
+    return [NSNumber numberWithLongLong:rid];
 }
 // Pending items never participate in server seq, read cursors or history pages.
 // Only explicit sends enter the volatile FIFO. On relaunch, require a retry.
 static BOOL outboxAck(NSDictionary *result,NSDictionary *entry){
     if(![result isKindOfClass:[NSDictionary class]] || ([result objectForKey:@"ok"] && !number([result objectForKey:@"ok"])))return NO;
     NSDictionary *message=record([result objectForKey:@"message"]);
+    if([result objectForKey:@"chat_id"] && number([result objectForKey:@"chat_id"])!=number([entry objectForKey:@"chat_id"]))return NO;
+    if([result objectForKey:@"message"] && (!message || number([message objectForKey:@"seq"])<=0))return NO;
+    if(message && [result objectForKey:@"seq"] && number([result objectForKey:@"seq"])!=number([message objectForKey:@"seq"]))return NO;
     if([message objectForKey:@"chat_id"] && number([message objectForKey:@"chat_id"])!=number([entry objectForKey:@"chat_id"]))return NO;
+    id expected=[entry objectForKey:@"random_id"];
+    id echoed=[message objectForKey:@"random_id"], outer=[result objectForKey:@"random_id"];
+    if((echoed && number(echoed)!=number(expected)) || (outer && number(outer)!=number(expected)))return NO;
     return number([message objectForKey:@"seq"])>0 || number([result objectForKey:@"seq"])>0;
 }
 static NSString *pendingPart(NSString *root,NSDictionary *entry,NSString *key){
-    return [root stringByAppendingPathComponent:[NSString stringWithFormat:@"out-%lld-%lld-%@",
-        number([entry objectForKey:@"uid"]),number([entry objectForKey:@"random_id"]),key]];
+    long long rid=number([entry objectForKey:@"random_id"]);
+    return [root stringByAppendingPathComponent:[NSString stringWithFormat:@"out-%lld-%@%lld-%@",
+        number([entry objectForKey:@"uid"]),rid>2147483647LL?@"r":@"",rid,key]];
 }
 static void removeParts(NSString *root,NSDictionary *entry){
     for(NSString *key in OCPartKeys())
@@ -20,8 +31,18 @@ static void removeParts(NSString *root,NSDictionary *entry){
 - (NSString *)pendingIndex {
     return [cacheRoot stringByAppendingPathComponent:[NSString stringWithFormat:@"pending-%lld.plist",uid]];
 }
+// These entries have an authoritative ACK. Only retry the local checkpoint,
+// never the upload. A later snapshot may also have committed the same removal.
+- (void)flushRetiredPending {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(flushRetiredPending) object:nil];
+    if(![retiredPending count] || !outbox || outboxOwner!=uid || uid<=0 || outboxIndexInvalid)return;
+    if(!saveCache(outbox,[self pendingIndex]))return;
+    for(NSDictionary *entry in retiredPending)removeParts(cacheRoot,entry);
+    [retiredPending removeAllObjects];
+}
 - (void)loadPending {
     if(outbox && outboxOwner==uid)return;
+    [retiredPending release];retiredPending=nil;
     [outbox release];outbox=[[NSMutableArray alloc] init];
     [pendingFIFO release];pendingFIFO=[[NSMutableArray alloc] init];
     outboxOwner=uid;outboxIndexInvalid=NO;
@@ -34,14 +55,27 @@ static void removeParts(NSString *root,NSDictionary *entry){
     if(!outboxIndexInvalid)[outbox addObjectsFromArray:saved];
 }
 - (void)forgetPending:(NSDictionary *)item {
-    [pendingFIFO removeObject:item];
     NSMutableArray *next=[NSMutableArray arrayWithArray:outbox];
     [next removeObject:item];
     if(!saveCache(next,[self pendingIndex])){
         [self setStatus:OCT(@"待发列表保存失败",@"Cannot save outbox")];return;
     }
+    [pendingFIFO removeObject:item];
     [outbox setArray:next];
     removeParts(cacheRoot,item);
+}
+- (void)acknowledgePending:(NSDictionary *)entry {
+    [pendingFIFO removeObject:entry];
+    if(![outbox containsObject:entry])return;
+    [self forgetPending:entry];
+    if(![outbox containsObject:entry])return;
+    // Index write failed. Keep the parts until a successful checkpoint, but
+    // never offer an acknowledged entry for manual or automatic retry.
+    if(!retiredPending)retiredPending=[[NSMutableArray alloc] init];
+    [retiredPending addObject:entry];
+    [outbox removeObject:entry];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(flushRetiredPending) object:nil];
+    [self performSelector:@selector(flushRetiredPending) withObject:nil afterDelay:2.0];
 }
 - (BOOL)discardPendingFor:(NSNumber *)cid {
     [self loadPending];
@@ -52,10 +86,10 @@ static void removeParts(NSString *root,NSDictionary *entry){
         else [kept addObject:item];
     }
     if(![removed count])return YES;
-    [pendingFIFO removeObjectsInArray:removed];
     if(!saveCache(kept,[self pendingIndex])){
         [self setStatus:OCT(@"待发列表保存失败",@"Cannot save outbox")];return NO;
     }
+    [pendingFIFO removeObjectsInArray:removed];
     [outbox setArray:kept];
     for(NSDictionary *item in removed)removeParts(cacheRoot,item);
     if(chat && (!cid || [cid isEqual:chat]))[self renderPending];
@@ -86,7 +120,7 @@ static void removeParts(NSString *root,NSDictionary *entry){
         UILabel *body=label(CGRectMake(13,5,bw-29,bh-10),16);
         body.text=value;body.numberOfLines=0;body.lineBreakMode=UILineBreakModeCharacterWrap;
         [bubble addSubview:body];[footer addSubview:bubble];
-        bubble.tag=(NSInteger)number([item objectForKey:@"random_id"]);
+        bubble.pendingIdentifier=number([item objectForKey:@"random_id"]);
         // Use the ordinary sent bubble. Reserve a finger-sized hit area
         // outside the tail, without adding a second line of text.
         CGFloat cx=CGRectGetMinX(bubble.frame)-17,cy=y+5+floor(bh/2);
@@ -122,7 +156,7 @@ static void removeParts(NSString *root,NSDictionary *entry){
         CGRect hit=bubble.frame;hit.origin.x-=36;hit.size.width+=36;
         if(!CGRectContainsPoint(hit,local))continue;
         for(NSDictionary *item in outbox){
-            if(![chat isEqual:[item objectForKey:@"chat_id"]] || number([item objectForKey:@"random_id"])!=bubble.tag)continue;
+            if(![chat isEqual:[item objectForKey:@"chat_id"]] || number([item objectForKey:@"random_id"])!=bubble.pendingIdentifier)continue;
             if([pendingFIFO containsObject:item]){[self setStatus:OCT(@"发送中…",@"Sending…")];return YES;}
             if(dismissibleChatSheet)return YES;
             [pendingChoice release];pendingChoice=[item retain];
@@ -156,6 +190,7 @@ static void removeParts(NSString *root,NSDictionary *entry){
     [entry setObject:[NSNumber numberWithLongLong:uid] forKey:@"uid"];
     [entry removeObjectForKey:@"folder"];
     if(!OCLivePartIDs([NSArray arrayWithObject:entry],uid))return NO;
+    for(NSDictionary *old in retiredPending)if([[old objectForKey:@"random_id"] isEqual:[entry objectForKey:@"random_id"]])return NO;
     for(NSDictionary *old in outbox)if([[old objectForKey:@"random_id"] isEqual:[entry objectForKey:@"random_id"]])return NO;
     NSArray *keys=OCPartKeys();
     for(NSString *key in keys)if([entry objectForKey:key]){

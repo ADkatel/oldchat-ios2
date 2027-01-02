@@ -6,6 +6,7 @@ static BOOL OCEnglish;
 #import "Wire.h"
 #import "OCPlatform.h"
 #import "OCRecords.h"
+#import "OCDialogPage.h"
 #import "OCOutboxFiles.h"
 enum { OCOpenChat=1, OCViewProfile, OCGroupInfo, OCEditNote, OCRemoveFriend, OCMute, OCUnmute, OCPin, OCUnpin, OCDeleteChat };
 #import "HistoryStore.h"
@@ -469,6 +470,21 @@ static NSString *cachedAttachmentName(long long account,long long media,NSString
     }
     return [NSString stringWithFormat:@"media-%lld-%lld-file-%@",account,media,name];
 }
+// Original attachments keep their exported names, but identity is account/media.
+static NSString *attachmentPrefix(long long account,long long mid) {
+    return [NSString stringWithFormat:@"media-%lld-%lld-file-",account,mid];
+}
+static BOOL regularAttachment(NSString *path){
+    struct stat info;
+    return lstat([path fileSystemRepresentation],&info)==0 && S_ISREG(info.st_mode) && info.st_size>0;
+}
+static NSString *existingAttachment(NSString *folder,long long account,long long mid,NSString *preferred){
+    if(regularAttachment([folder stringByAppendingPathComponent:preferred]))return preferred;
+    NSString *prefix=attachmentPrefix(account,mid);
+    for(NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:folder error:NULL])
+        if([name hasPrefix:prefix] && regularAttachment([folder stringByAppendingPathComponent:name]))return name;
+    return nil;
+}
 static NSString *fileSize(long long bytes) {
     if(bytes<=0) return OCT(@"大小未知",@"Size unknown");
     if(bytes<1024) return [NSString stringWithFormat:@"%lld B",bytes];
@@ -667,6 +683,10 @@ static UITextField *input(CGRect rect,NSString *hint) {
     v.contentVerticalAlignment=UIControlContentVerticalAlignmentCenter;
     return v;
 }
+static UIBarButtonItem *ocCloseButton(id target,SEL action) {
+    return [[[UIBarButtonItem alloc] initWithTitle:OCT(@"关闭",@"Close")
+        style:UIBarButtonItemStyleBordered target:target action:action] autorelease];
+}
 static UIImage *chatGlyph(BOOL down) {
     static UIImage *glyphs[2];
     int index=down?1:0;
@@ -800,11 +820,11 @@ static UIImage *chatGlyph(BOOL down) {
             case 382: case 383: case 1103:
             case 301: case 302: case 303: case 601: case 602: case 603: case 604:
                 if(v.tag==601 && [(UILabel *)[body viewWithTag:602] textAlignment]==UITextAlignmentRight)continue;
-                if(v.tag==602 && [(UILabel *)v numberOfLines]==0 && [self.reuseIdentifier isEqual:@"service"]){
+                if(v.tag==602 && [(UILabel *)v numberOfLines]==0 && [(UILabel *)v textAlignment]==UITextAlignmentLeft && [self.reuseIdentifier isEqual:@"service"]){
                     UITableView *list=(UITableView *)self.superview;
                     while(list && ![list isKindOfClass:[UITableView class]])list=(UITableView *)list.superview;
                     if(!list)continue;
-                    r.size.width=OCServiceLineWidth(list.bounds.size.width,list.style==UITableViewStyleGrouped,NO,r.origin.x>30);
+                    r.size.width=MIN(MAX(0,right-r.origin.x),OCServiceLineWidth(list.bounds.size.width,list.style==UITableViewStyleGrouped,NO,r.origin.x>30));
                     break;
                 }
                 r.size.width=MAX(0,right-r.origin.x);break;
@@ -921,6 +941,51 @@ static UIView *backgroundHint(NSString *text) {
     if(panel!=note){note.tag=2912;panel.tag=2911;}
     return panel;
 }
+// UIKit can resize a form sheet after presentation. Reflow existing tiles
+// only when the viewport changes, without decoding them again on scroll.
+enum { OCAlbumChooseTag=30001, OCStickerMoreTag=30002 };
+@interface OCPhotoGrid : UIScrollView {
+    NSUInteger tileCount;
+    BOOL hasMore;
+    CGSize laidOut;
+}
+- (void)configureCount:(NSUInteger)count more:(BOOL)more;
+- (CGRect)tileFrame:(NSUInteger)index;
+@end
+@implementation OCPhotoGrid
+- (CGRect)tileFrame:(NSUInteger)index {
+    OCPhotoGridMetrics f=OCPhotoGridLayout(self.bounds.size.width,tileCount,hasMore);
+    return CGRectMake(f.inset+(index%f.columns)*78,8+(index/f.columns)*78,70,70);
+}
+- (void)configureCount:(NSUInteger)count more:(BOOL)more {
+    tileCount=count;hasMore=more;laidOut=CGSizeZero;
+    [self setNeedsLayout];[self layoutIfNeeded];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGSize size=self.bounds.size;
+    if(size.width<=0 || size.height<=0 || CGSizeEqualToSize(laidOut,size))return;
+    laidOut=size;
+    OCPhotoGridMetrics f=OCPhotoGridLayout(size.width,tileCount,hasMore);
+    CGFloat h=tileCount?f.height:0;
+    for(UIView *v in self.subviews){
+        if(v.tag==OCAlbumChooseTag || v.tag==OCStickerMoreTag){
+            CGFloat y=v.tag==OCAlbumChooseTag?12:f.moreY;
+            v.frame=CGRectMake(f.buttonLeft,y,f.buttonWidth,44);
+            h=MAX(h,y+54);
+        }else if(v.tag==2911 && !tileCount){
+            v.frame=CGRectMake(0,8,size.width,v.bounds.size.height);
+            [v setNeedsLayout];
+            h=CGRectGetMaxY(v.frame)+8;
+        }else if(v.tag>0 && (NSUInteger)v.tag<=tileCount && [v isKindOfClass:[UIButton class]]){
+            v.frame=[self tileFrame:v.tag-1];
+        }
+    }
+    self.contentSize=CGSizeMake(size.width,h);
+    if(!self.dragging && !self.decelerating)
+        self.contentOffset=CGPointMake(0,MIN(MAX(0,self.contentOffset.y),MAX(0,h-size.height)));
+}
+@end
 static void alignActivity(UIActivityIndicatorView *wheel,UINavigationBar *host) {
     if(!wheel || !host)return;
     wheel.userInteractionEnabled=NO;
@@ -1099,7 +1164,13 @@ static UIView *searchStrip(UITextField **field, NSString *placeholder, id target
     long long replyUserID;
     CGPoint parkedOffset;
     UIBarButtonItem *pageAction;
+#if OC_MODERN_SDK
+    BOOL editsPadSplit;
+#endif
 }
+#if OC_MODERN_SDK
+@property(nonatomic) BOOL editsPadSplit;
+#endif
 @property(nonatomic,retain) UIBarButtonItem *pageAction;
 @property(nonatomic) NSInteger momentRoute;
 @property(nonatomic,copy) NSArray *postSections;
@@ -1223,6 +1294,9 @@ static UIView *photoSurface(UIImage *picture){
 - (BOOL)shouldAutorotateToInterfaceOrientation:(UIInterfaceOrientation)o {return OCPageRotation(o);}
 @end
 @implementation OldChatDetailPage
+#if OC_MODERN_SDK
+@synthesize editsPadSplit;
+#endif
 - (UIBarButtonItem *)pageAction {return pageAction;}
 - (void)setPageAction:(UIBarButtonItem *)action {
     if(action && pageAction && action.action==pageAction.action && action.target==pageAction.target &&
@@ -1374,6 +1448,7 @@ static NSData *readThumbnail(NSString *path) {
     @try {
         NSURLRequest *req=[NSURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:8];
         conn=[[NSURLConnection alloc] initWithRequest:req delegate:self];
+        if(conn)OCNetAdd(OCNetThumbGET,1);
         NSDate *limit=[NSDate dateWithTimeIntervalSinceNow:10];
         while(conn && !done && [limit timeIntervalSinceNow]>0)
             if(![[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:limit])break;
@@ -1428,7 +1503,8 @@ static id decodedThumb(NSData *data) {
 
 // Shared geometry, directional theme and image cache for every chat cell.
 #include "Components.inc"
-@interface Bubble : UIView { BOOL outlined; BOOL sticker; BOOL outgoing; BOOL packet; BOOL quoteCap; BOOL forwardInset; BOOL underQuote; }
+@interface Bubble : UIView { long long pendingIdentifier; UIImage *staticImage; BOOL outlined; BOOL sticker; BOOL outgoing; BOOL packet; BOOL quoteCap; BOOL forwardInset; BOOL underQuote; }
+@property(nonatomic,assign) long long pendingIdentifier;
 @property(nonatomic) BOOL outlined;
 @property(nonatomic) BOOL sticker;
 @property(nonatomic) BOOL underQuote;
@@ -1437,22 +1513,27 @@ static id decodedThumb(NSData *data) {
 @property(nonatomic) BOOL forwardInset;
 @property(nonatomic) BOOL outgoing;
 - (void)paintBubble;
+- (void)setStaticImage:(UIImage *)image;
+- (void)dropStaticImage;
 @end
 @implementation Bubble
-@synthesize outgoing,packet,quoteCap,forwardInset,underQuote,sticker,outlined;
+@synthesize pendingIdentifier,outgoing,packet,quoteCap,forwardInset,underQuote,sticker,outlined;
 - (void)setOutlined:(BOOL)value {
     if(value==outlined)return;
     outlined=value;[self setNeedsDisplay];
-    // A tier-0 bubble snapshot is a subview; do not let it cover the
-    // long-press outline or selection state. The native body takes over
-    // while outlined, then the snapshot returns.
-    UIImageView *snap=(UIImageView *)[self viewWithTag:220];
-    UILabel *body=(UILabel *)[self viewWithTag:203];
-    if(snap && body && snap.image){
-        snap.hidden=value;
-        body.hidden=!value;
-    }
+    if(staticImage)[[self viewWithTag:203] setHidden:!value];
 }
+- (void)setStaticImage:(UIImage *)image {
+    if(staticImage==image)return;
+    [image retain];[staticImage release];staticImage=image;
+    [self setNeedsDisplay];
+}
+- (void)dropStaticImage {
+    if(!staticImage)return;
+    [self setStaticImage:nil];
+    [[self viewWithTag:203] setHidden:NO];
+}
+- (void)dealloc { [staticImage release];[super dealloc]; }
 - (void)setSticker:(BOOL)value { if(sticker!=value){sticker=value;[self setNeedsDisplay];} }
 - (void)setUnderQuote:(BOOL)value { if(underQuote!=value) { underQuote=value; [self setNeedsDisplay]; } }
 - (void)setPacket:(BOOL)value { if(packet!=value){packet=value;[self setNeedsDisplay];} }
@@ -1554,7 +1635,7 @@ static id decodedThumb(NSData *data) {
 }
 
 - (void)drawRect:(CGRect)rect {
-
+    if(staticImage && !outlined){[staticImage drawAtPoint:CGPointZero];return;}
     CGSize size=self.bounds.size;
     UIImage *image=[(UIImageView *)[self viewWithTag:204] image];
     if(sticker && image && image.size.width>0 && image.size.height>0){
@@ -1602,18 +1683,6 @@ static id decodedThumb(NSData *data) {
 // plus its text; sender, avatar, time, quote caps, voice progress, selection
 // marks and long-press outlines remain live UIKit views. The rendered pixels
 // are identical to the normal Bubble + UILabel path.
-static NSString *ocBubbleSnapshotKey(long long cid,long long seq,NSString *text,CGFloat width,CGFloat height,BOOL mine) {
-    if(cid<=0 || seq<=0 || ![text length] || width<=0 || height<=0)return nil;
-    NSData *data=[text dataUsingEncoding:NSUTF8StringEncoding];
-    if(!data)return nil;
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256([data bytes],(CC_LONG)[data length],digest);
-    static const char alphabet[]="0123456789abcdef";
-    char hex[CC_SHA256_DIGEST_LENGTH*2+1];
-    for(int i=0;i<CC_SHA256_DIGEST_LENGTH;i++){hex[2*i]=alphabet[digest[i]>>4];hex[2*i+1]=alphabet[digest[i]&15];}
-    hex[sizeof(hex)-1]=0;
-    return [NSString stringWithFormat:@"%lld:%lld:%d:%.0f:%.0f:%s",cid,seq,mine?1:0,width,height,hex];
-}
 static UIImage *ocRenderBubbleSnapshot(NSString *text,CGFloat width,CGFloat height,BOOL mine) {
     if(![text length] || width<1 || width>320 || height<1 || height>400)return nil;
     UIGraphicsBeginImageContext(CGSizeMake(width,height));
@@ -1740,6 +1809,7 @@ static void OCCancelVisibleSheet(UIActionSheet *sheet){
     NSInteger i=sheet.cancelButtonIndex;
     if(i>=0 && i<sheet.numberOfButtons)[sheet dismissWithClickedButtonIndex:i animated:ocMotion];
 }
+#if defined(OC_LAYOUT_DIAGNOSTICS)
 static NSMutableString *sheetTrace;
 static void ocSheetTrace(NSString *line) {
     @synchronized([NSString class]){
@@ -1749,6 +1819,9 @@ static void ocSheetTrace(NSString *line) {
         [sheetTrace writeToFile:[OCDataRoot() stringByAppendingPathComponent:@"tmp/sheet-touch.txt"] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     }
 }
+#else
+#define ocSheetTrace(...) ((void)0)
+#endif
 #include "Services.inc"
 #include "Presence.inc"
 #include "Voice.inc"
@@ -1763,13 +1836,14 @@ static void ocSheetTrace(NSString *line) {
     long long avatarMedia;
     BOOL mine;
     BOOL photo,sticker,video,file,card,forward;
-    NSUInteger lastUse,presentationEpoch;
+    NSUInteger lastUse,presentationEpoch,snapshotSerial;
 }
 @end
 @implementation OCMessageLayout
 - (void)dealloc { [source release];[quote release];[text release];[senderName release];[super dealloc]; }
 @end
 #if OC_MODERN_SDK
+#include "OCPadTransition.h"
 @protocol OCPadConversationOwner
 - (void)startPadRotation;
 - (void)padSizeChanged;
@@ -1827,7 +1901,7 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     UISegmentedControl *padKinds;
     UIBarButtonItem *padClose,*padBack;
     UILabel *padEmptyTip;
-    UIView *padEmpty,*padShade,*padPane,*padSheet;
+    UIView *padEmpty,*padShade,*padPane,*padStage,*padSheet;
     CGSize lastPadSize;
     UIPopoverController *albumPopover;
 #endif
@@ -1841,7 +1915,7 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     int voiceSeconds;
     long long outboxOwner;
     BOOL outboxIndexInvalid;
-    NSMutableArray *outbox,*pendingFIFO;
+    NSMutableArray *outbox,*pendingFIFO,*retiredPending;
     NSDictionary *pendingChoice;
     NSMutableSet *removedIDs;
     UIImagePickerController *photoPicker;
@@ -1875,7 +1949,7 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     UIView *screen;
     UIView *startupCover;
     BOOL conversationTransition;
-    BOOL detailOverlay,overlayEntering,deferOverlayAttach,mediaScheduled;
+    BOOL detailOverlay,transitionOpen,mediaScheduled;
     CGFloat savedStorageOffset;
     NSMutableArray *bitmapOrder;
     NSUInteger bitmapBytes;
@@ -1918,7 +1992,8 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     UIToolbar *selectionBar;
     BOOL attachmentMenuOpen;
     UIButton *attachButton;
-    UIBarButtonItem *selectionCountItem,*selectionReportItem,*selectionDeleteItem,*selectionForwardItem;
+    UILabel *selectionCountLabel;
+    UIBarButtonItem *selectionReportItem,*selectionDeleteItem,*selectionForwardItem;
     BOOL transitioningPage;
     UINavigationBar *bar;
     UINavigationItem *nav;
@@ -1946,6 +2021,7 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     CGPoint chatSourceOffset;
     NSString *chatSourceTitle;
     BOOL openingDetailConversation,showingForwardRecord;
+    NSString *padDetailKey;
     NSNumber *detailImageScope;
     NSMutableDictionary *forwardPreviewCache;
     BOOL restoringChatSource;
@@ -2008,7 +2084,7 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     UITextField *packetAmount,*packetCount,*packetTitle;
     NSString *claimPacketID;
     NSArray *accountChoices;
-    BOOL suspendingAccount;
+    BOOL suspendingAccount,expiringSession;
     long long previousAccountUID;
     NSString *previousAccountToken;
     BOOL previousAccountUnsaved;
@@ -2016,6 +2092,10 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     BOOL editingStickers;
     UITextField *contactAlertInput;
     UIAlertView *contactAlert;
+    UIAlertView *customTitleAlert;
+    UITextField *customTitleInput;
+    UISegmentedControl *customTitleColors;
+    NSString *pendingTitleName,*pendingTitleColor;
     CGPoint contactAlertCenter;
     NSMutableDictionary *readObserved,*readAcknowledged;
     NSTimeInterval nextReadAttempt;
@@ -2045,9 +2125,7 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     UIActionSheet *dismissibleChatSheet;
     UITouch *outsideSheetTouch;
     BOOL sheetClosing,changingMaster,slidingOut;
-    UIBarButtonItem *padReturnItem;
-    NSTimeInterval feedDue,noticeDue,lastFeedSuccess;
-    long long lastFeedScope;
+    NSTimeInterval feedDue,noticeDue;
     BOOL inboxOpen,inboxReadPending,inboxReadInFlight;
     NSUInteger inboxGeneration,inboxCountRequest;
     NSInteger inboxReadFloor;
@@ -2058,6 +2136,7 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     BOOL feedToTop;
     BOOL feedRequested;
     NSDictionary *noticeSnapshot;
+    UIViewController *miniShareSource;
     UIViewController *noticeSource; // owned by the current navigation stack
     NSArray *contactGroupRows,*dialogSnapshot;
     NSDictionary *groupLetters,*contactLetters;
@@ -2088,6 +2167,9 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     BOOL showingTitleCatalog,titleCatalogLoaded,titleLoadFailed;
     NSMutableArray *titleItems;
     long long titleCustomPrice;
+    BOOL titlePriceValid;
+    long long pendingTitlePrice,pendingTitleUID;
+    NSString *pendingTitleToken;
     NSString *pendingTitleID;
     CGPoint walletReturnOffset;
     UISegmentedControl *formColorControl;
@@ -2099,7 +2181,7 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     NSUInteger historyGeneration,historyReadEpoch,stampReady;
     long long stampPrevious;
     NSMutableData *stampBuffer;
-    BOOL readingHistory,historyLoaded;
+    BOOL readingHistory,historyLoaded,openingReadPending,openingFillAttempted,fillingOpening;
     NSDictionary *meProfile;
     BOOL avatarLoading,bitmapLoading,bitmapScanNeeded;
     NSMutableSet *unavailableThumbnails;
@@ -2107,12 +2189,8 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     NSMutableDictionary *bitmapCache;
     NSMutableSet *bitmapFailures;
     NSMutableDictionary *measureCache,*measureBackup,*pictureCache,*timeLabels;
-    NSMutableDictionary *rowGeometry;
-    long long rowGeometryChat,rowGeometryOwner;
-    BOOL rowGeometryEnglish,rowGeometryDirty,rowGeometryFlushScheduled;
     NSMutableDictionary *bubbleSnapshots;
     NSMutableArray *bubbleSnapshotOrder;
-    NSMutableSet *snapshotScanned;
     NSUInteger bubbleSnapshotBytes;
     long long snapshotWarmChat;
     NSInteger snapshotWarmFrom,snapshotWarmTo,snapshotWarmCursor;
@@ -2130,7 +2208,7 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
     NSString *token;
     NSNumber *chat;
     long long uid;
-    BOOL busy,active,editingMessage;
+    BOOL busy,active,editingMessage,exportingLogs,updateChecking;
     NSUInteger requestSerial,activeRequest;
     UIAlertView *blockingAlert; // non-owning, only this alert may release its own UI lock
     BOOL deletionQueued;
@@ -2202,6 +2280,8 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
 - (void)layoutMomentDraft;
 - (void)finishPadRotation;
 - (void)layoutPadColumns;
+- (BOOL)tracksPadMasterForPage:(UIViewController *)page;
+- (void)stagePadMasterForPage:(UIViewController *)page;
 - (void)showPadTab:(NSInteger)target;
 - (void)selectPadRow:(NSDictionary *)entry index:(NSUInteger)index;
 - (void)searchPadContacts;
@@ -2219,7 +2299,12 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
 - (BOOL)allowMasterSelection;
 - (void)syncPadReturn;
 - (void)fillMemberPage;
-- (void)settleOverlay:(UIView *)view;
+- (UIView *)conversationHost;
+- (void)beginConversationTransition:(BOOL)entering;
+- (void)commitConversationTransition;
+- (void)finishConversationTransition;
+- (void)toggleSelectedAtIndex:(NSIndexPath *)index;
+- (void)updateSelectionControls;
 - (void)refreshVisibleFeed;
 - (void)handleMessageChoice:(UIActionSheet *)sheet index:(NSInteger)index;
 - (CGFloat)detailWidth;
@@ -2240,14 +2325,11 @@ ServiceHost,UIApplicationDelegate,UITableViewDelegate,UITableViewDataSource,UITe
 - (void)drainPending;
 - (BOOL)discardPendingFor:(NSNumber *)cid;
 - (void)request:(NSString *)method params:(NSDictionary *)params;
-- (void)loadRowGeometryForChat:(long long)cid;
-- (void)flushRowGeometry;
-- (void)scheduleRowGeometryFlush;
 - (void)discardRowGeometryForChat:(long long)cid;
 - (void)discardRowGeometryForCurrentAccount;
 - (void)scheduleBubbleSnapshotWarm;
 - (void)warmBubbleSnapshots;
-- (void)storeBubbleSnapshot:(UIImage *)image forKey:(NSString *)key;
+- (void)storeBubbleSnapshot:(UIImage *)image forKey:(NSNumber *)key;
 - (void)clearBubbleSnapshots;
 @end
 // Local metadata only, never included in the RPC parameters.
@@ -2283,6 +2365,7 @@ static NSDictionary *recallMarker(NSDictionary *row,NSNumber *seq,long long acto
     NSDictionary *prefs=[NSDictionary dictionaryWithContentsOfFile:ocSettingsPath()];
     OCEnglish=number([prefs objectForKey:@"english"])!=0;
     ocMotion=!number([prefs objectForKey:@"disableMotion"]);
+    OCPadKeepPortraitSidebar=tabletLayout && number([prefs objectForKey:@"keepPadPortraitSidebar"])!=0;
     [UIView setAnimationsEnabled:ocMotion];
 
     window=[[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
@@ -2365,11 +2448,6 @@ static NSDictionary *recallMarker(NSDictionary *row,NSNumber *seq,long long acto
     ocDeleteLegacyMeasures();
     presentationEpoch=1;
     measureCache=[[NSMutableDictionary alloc] init]; measureBackup=[[NSMutableDictionary alloc] init]; pictureCache=[[NSMutableDictionary alloc] init];
-    rowGeometry=[[NSMutableDictionary alloc] init];
-    rowGeometryOwner=0;rowGeometryChat=0;rowGeometryEnglish=OCEnglish;
-    bubbleSnapshots=[[NSMutableDictionary alloc] init];
-    bubbleSnapshotOrder=[[NSMutableArray alloc] init];
-    snapshotScanned=[[NSMutableSet alloc] init];
     snapshotWarmChat=0;
     cacheRoot=[[OCDataRoot() stringByAppendingPathComponent:@"Library"] copy];
 
@@ -2673,13 +2751,41 @@ static NSDictionary *recallMarker(NSDictionary *row,NSNumber *seq,long long acto
     replyBar.hidden=YES;
     [screen insertSubview:replyBar aboveSubview:table];
 }
+- (NSString *)composerText {
+    return text.text;
+}
+- (void)setComposerText:(NSString *)value {
+    text.text=value ?: @"";
+    [self updateSendGlyph];
+}
+- (BOOL)composerEditing {
+    return [text isFirstResponder];
+}
+- (void)composerResign {
+    [text resignFirstResponder];
+}
+- (void)composerEndEditing {
+    [text endEditing:YES];
+}
+- (void)composerBecomeFirstResponder {
+    [text becomeFirstResponder];
+}
+- (void)setComposerInteractionEnabled:(BOOL)enabled {
+    text.userInteractionEnabled=enabled;
+}
 - (void)layout:(BOOL)keyboard {
     editingMessage=keyboard;
     CGFloat replyHeight=chat && replySequence?34:0;
     CGFloat kb=keyboard?(detailKeyboardHeight>0?detailKeyboardHeight:(tabletLayout?264:216)):0;
     OCMainLayout f=OCMainFrames(screen.bounds.size.width,screen.bounds.size.height,tabletLayout,chat!=nil,section==1,kb,replyHeight);
-    // Chat views live inside padPane, which already starts at the divider.
+    // The stage inside the fixed column uses local coordinates.
     if(tabletLayout)f.left=0;
+#if OC_MODERN_SDK
+    if(tabletLayout && !chat && [self tracksPadMasterForPage:detailNavigation.topViewController]){
+        OCDetailFrame master=OCPadMasterFrame(screen.bounds.size.width,[self splitPad],YES);
+        f.left=master.left;f.width=master.width;
+    }
+#endif
     bar.frame=CGRectMake(f.left,0,f.width,44);
     if(spinner.superview==bar)alignActivity(spinner,bar);
     composer.frame=CGRectMake(f.left,f.composerY,f.width,44);
@@ -2712,8 +2818,11 @@ static NSDictionary *recallMarker(NSDictionary *row,NSNumber *seq,long long acto
     [self updateLatestControl];
 }
 
-- (void)textFieldDidBeginEditing:(UITextField *)f { if(f==text) [self layout:YES]; }
-- (void)textFieldDidEndEditing:(UITextField *)f { if(f==text) { [self layout:NO]; } }
+- (void)setComposerPlaceholder:(NSString *)hint {
+    text.placeholder=hint ?: @"";
+}
+- (void)textFieldDidBeginEditing:(UITextField *)f { if(f==text)[self layout:YES]; }
+- (void)textFieldDidEndEditing:(UITextField *)f { if(f==text)[self layout:NO]; }
 - (BOOL)textFieldShouldReturn:(UITextField *)f {
 #if OC_MODERN_SDK
     if(f==padQuery){[self searchPadContacts];return NO;}
@@ -2803,6 +2912,12 @@ static NSDictionary *recallMarker(NSDictionary *row,NSNumber *seq,long long acto
     [self setBusy:YES];
     if(!passiveRequest && ![method isEqual:@"local.deleteMessages"]) [self setStatus:OCT(@"正在连接…",@"Connecting…")];
     NSDictionary *snapshot=params?[[params copy] autorelease]:[NSDictionary dictionary];
+    // A dictionary copy alone leaves the live profile-version map shared with the encoder.
+    if([[snapshot objectForKey:@"known"] isKindOfClass:[NSMutableDictionary class]]){
+        NSMutableDictionary *job=[NSMutableDictionary dictionaryWithDictionary:snapshot];
+        [job setObject:[[[snapshot objectForKey:@"known"] copy] autorelease] forKey:@"known"];
+        snapshot=job;
+    }
     id metadata=[NSNull null];
     if([method isEqual:@"messages.delete"]){
         NSNumber *seq=[snapshot objectForKey:@"seq"];
@@ -2829,6 +2944,7 @@ static NSDictionary *recallMarker(NSDictionary *row,NSNumber *seq,long long acto
             name=[NSString stringWithFormat:@"media-%lld-%lld-orig.%@",account,number(mid),ext];
         else name=cachedAttachmentName(account,number(mid),filename);
         NSString *folder=[params objectForKey:@"folder"] ?: [[source stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+        if(!movieExtension(params) && existingAttachment(folder,account,number(mid),name))return mid;
         NSString *path=[folder stringByAppendingPathComponent:name];
         if([data writeToFile:path atomically:YES])chmod([path fileSystemRepresentation],0600);
         return mid;
@@ -2877,6 +2993,18 @@ static NSDictionary *recallMarker(NSDictionary *row,NSNumber *seq,long long acto
             rpcParams=[NSMutableDictionary dictionaryWithDictionary:params];
             [rpcParams removeObjectForKey:@"anchor_seq"];
         }
+        if([method isEqual:@"messages.getHistory"] && [[params objectForKey:@"dir"] isEqual:@"before"] &&
+           number([params objectForKey:@"anchor_seq"])>1){
+            int requested=(int)number([params objectForKey:@"limit"]);
+            HistoryStore *lookup=[[HistoryStore alloc] initWithPath:[args objectAtIndex:2] error:NULL];
+            int missing=[lookup missingBefore:number([params objectForKey:@"anchor_seq"])
+                chat:number([params objectForKey:@"chat_id"]) limit:requested];
+            [lookup release];
+            if(missing>0 && missing<requested){
+                rpcParams=[NSMutableDictionary dictionaryWithDictionary:params];
+                [rpcParams setObject:[NSNumber numberWithInt:missing] forKey:@"limit"];
+            }
+        }
         BOOL uploading=[method isEqual:@"local.outbox"];
         if([method isEqual:@"local.deleteMessages"]){
             NSString *error=nil;
@@ -2914,6 +3042,9 @@ static NSDictionary *recallMarker(NSDictionary *row,NSNumber *seq,long long acto
                 if(![[ex reason] isEqual:@"UNKNOWN_METHOD"] && ![[ex reason] isEqual:@"METHOD_NOT_ALLOWED"])@throw;
                 result=[wire call:method params:rpcParams ?: params token:ticket];
             }
+        } else if([method isEqual:@"dialogs.get"]){
+            result=OCDialogSlice(wire,params,ticket,[NSDate timeIntervalSinceReferenceDate]);
+            if(!result)[NSException raise:@"OldChat" format:@"%@",OCT(@"未收到完整会话列表",@"Incomplete chat list")];
         } else result=uploading?[self sendPending:params ticket:ticket]:[wire call:method params:rpcParams ?: params token:ticket];
         if([method isEqual:@"messages.delete"] && record(result) && number([result objectForKey:@"ok"])){
             NSString *err=nil;
@@ -2925,7 +3056,7 @@ static NSDictionary *recallMarker(NSDictionary *row,NSNumber *seq,long long acto
             }
             [store release];
         }
-        if(uploading && !outboxAck(result,params))result=OCT(@"未确认送达",@"Delivery not confirmed");
+        if((uploading || [method isEqual:@"messages.send"]) && !outboxAck(result,params))result=OCT(@"未确认送达",@"Delivery not confirmed");
         if(([method isEqual:@"messages.send"] || uploading || [method isEqual:@"redpacket.send"]) && [result isKindOfClass:[NSDictionary class]]) {
             id message=[result objectForKey:@"message"];
             if([message isKindOfClass:[NSDictionary class]]) {
@@ -2944,16 +3075,65 @@ static NSDictionary *recallMarker(NSDictionary *row,NSNumber *seq,long long acto
             NSString *err=nil; HistoryStore *store=[[HistoryStore alloc] initWithPath:[args objectAtIndex:2] error:&err];
             NSString *dir=[params objectForKey:@"dir"]; NSString *moreKey=[dir isEqual:@"before"]?@"has_more_before":@"has_more_after";
             id messages=[result objectForKey:@"messages"] ?: [result objectForKey:@"items"];
-            if(!messages && [result objectForKey:moreKey] && ![[result objectForKey:moreKey] boolValue]) messages=[NSArray array];
+            OCPageMode mode=OCHistoryPageMode(result,dir,number([params objectForKey:@"anchor_seq"]));
+            if(mode!=OCPageRows)OCNetAdd(mode==OCPageMalformed?OCNetInvalidPage:OCNetEmptyPage,1);
+            if(mode==OCPageMalformed){
+                [store release];
+                [NSException raise:@"OldChat" format:@"%@",OCT(@"消息响应不完整",@"Incomplete history response")];
+            }
             if([messages isKindOfClass:[NSArray class]]) {
                 NSMutableDictionary *normalized=[NSMutableDictionary dictionaryWithDictionary:result];
                 [normalized setObject:messages forKey:@"messages"];
-                if(![normalized objectForKey:moreKey]) [normalized setObject:[NSNumber numberWithBool:([messages count]>0 && [messages count]>=number([params objectForKey:@"limit"]))] forKey:moreKey];
+                // An omitted flag is not an authoritative beginning of history.
+                if(![normalized objectForKey:moreKey]) [normalized setObject:[NSNumber numberWithBool:([messages count]>0 && ([dir isEqual:@"before"] || [messages count]>=number([(rpcParams ?: params) objectForKey:@"limit"])))] forKey:moreKey];
                 result=normalized;
             }
             BOOL ok=store && [messages isKindOfClass:[NSArray class]];
-            if(ok && [dir isEqual:@"around"]) ok=[store mergeMessages:messages chat:number([params objectForKey:@"chat_id"]) error:&err];
-            else if(ok) ok=[store storePage:messages chat:number([params objectForKey:@"chat_id"]) direction:dir anchor:number([params objectForKey:@"anchor_seq"]) hasMore:[[result objectForKey:moreKey] boolValue] error:&err];
+            long long beforeAnchor=number([params objectForKey:@"anchor_seq"]);
+            BOOL splitPage=ok && [dir isEqual:@"before"] && number([result objectForKey:moreKey]) &&
+                !OCBeforeTouchesAnchor(messages,beforeAnchor);
+            BOOL repeatBoundary=NO;
+            if(splitPage){
+                // A server may permanently omit a sequence. An explicit
+                // recheck with the same upper boundary may display the exact
+                // page, but it must not certify the skipped interval.
+                NSDictionary *prior=[store confirmedPageBefore:beforeAnchor chat:number([params objectForKey:@"chat_id"]) error:NULL];
+                long long previous=prior?number([[orderedMessages([prior objectForKey:@"messages"]) lastObject] objectForKey:@"seq"]):0;
+                repeatBoundary=previous>0 && previous==number([[orderedMessages(messages) lastObject] objectForKey:@"seq"]);
+            }
+            NSMutableDictionary *preserved=[NSMutableDictionary dictionary];
+            // Only an explicit anchored end may create empty coverage.
+            if(mode==OCPageEmptyLatest || mode==OCPageEmptyAfter || mode==OCPageMissingTarget)ok=YES;
+            else if(ok && [dir isEqual:@"around"]) ok=[store mergeMessages:messages chat:number([params objectForKey:@"chat_id"]) preserving:preserved error:&err];
+            else if(ok) ok=[store storePage:messages chat:number([params objectForKey:@"chat_id"]) direction:dir anchor:number([params objectForKey:@"anchor_seq"]) hasMore:[[result objectForKey:moreKey] boolValue] preserving:preserved error:&err];
+            if(ok && [preserved count]){
+                NSMutableArray *resolved=[NSMutableArray arrayWithCapacity:[messages count]];
+                for(NSDictionary *item in messages){
+                    NSNumber *seq=[NSNumber numberWithLongLong:number([item objectForKey:@"seq"])];
+                    [resolved addObject:[preserved objectForKey:seq] ?: item];
+                }
+                [(NSMutableDictionary *)result setObject:resolved forKey:@"messages"];
+            }
+            // Complete a short newest page from the proven SQLite chain on
+            // this worker. Do not add arbitrary rows across a missing interval.
+            NSUInteger target=MIN((NSUInteger)RecentChatCount,(NSUInteger)number([params objectForKey:@"limit"]));
+            if(ok && splitPage && !repeatBoundary){
+                // Saved the lower island. Do not splice it to an unrelated
+                // viewport or mark the chat complete. A retry asks only
+                // for the newly narrowed gap, never an automatic loop.
+                result=OCT(@"记录尚有缺口，请再加载一次",@"History gap. Load earlier messages again.");
+            }
+            if(ok && !splitPage && [dir isEqual:@"before"] && [messages count] &&
+               [messages count]<target && number([result objectForKey:moreKey])){
+                NSArray *sorted=orderedMessages([result objectForKey:@"messages"]);
+                long long first=number([[sorted objectAtIndex:0] objectForKey:@"seq"]);
+                NSDictionary *prefix=[store confirmedMessagesBefore:first chat:number([params objectForKey:@"chat_id"])
+                    limit:(int)(target-[sorted count]) error:NULL];
+                if([[prefix objectForKey:@"messages"] count]){
+                    [(NSMutableDictionary *)result setObject:[[prefix objectForKey:@"messages"] arrayByAddingObjectsFromArray:sorted] forKey:@"messages"];
+                    [(NSMutableDictionary *)result setObject:[prefix objectForKey:@"has_more"] forKey:moreKey];
+                }
+            }
             [store release]; if(!ok) result=err ?: OCT(@"历史保存失败",@"Could not save history");
         }
     }
@@ -3190,10 +3370,9 @@ static NSArray *reportList(NSDictionary *reply,int index){
     viewingReports=YES;reportIndex=0;reportPending=0;
     for(int i=0;i<2;i++)if(!reportPages[i] || [NSDate timeIntervalSinceReferenceDate]-reportReadAt[i]>60)reportPending|=1<<i;
     [self presentDetailAnimated:NO];
-    [self beginLayerTransition:detailNavigation.view entering:YES];
     detailPage.title=OCT(@"我的举报",@"My reports");
     detailPage.pageAction=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refreshDetailPage)] autorelease];
-    detailPage.navigationItem.leftBarButtonItem=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeDetail)] autorelease];
+    detailPage.navigationItem.leftBarButtonItem=ocCloseButton(self,@selector(closeDetail));
     UISegmentedControl *reports=[self attachmentTabs:OCT(@"我提交的",@"Submitted") other:OCT(@"收到的处理",@"Decisions") action:@selector(reportTab:)];
     reports.frame=CGRectMake(0,0,187,30);
     detailPage.navigationItem.titleView=reports;
@@ -3239,10 +3418,29 @@ static NSArray *reportList(NSDictionary *reply,int index){
     NSTimeInterval time=[[ticket objectForKey:@"time"] doubleValue];
     return time>0 && [self isLocalToday:[NSDate dateWithTimeIntervalSince1970:time]]?plainValue([ticket objectForKey:@"total_reward"]):nil;
 }
+- (NSString *)scratchRewardFromStatus:(NSDictionary *)state {
+    if(![state isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *value=firstText(state,@"today_reward total_reward reward coin_reward today_reward_coins");
+    if(value) return value;
+    NSDictionary *last=record([state objectForKey:@"lastScratch"]) ?:
+        record([state objectForKey:@"last_scratch"]);
+    if(last){
+        value=firstText(last,@"total_reward reward coin_reward");
+        if(value) return value;
+    }
+    id slots=[state objectForKey:@"slots"];
+    if([slots isKindOfClass:[NSArray class]] && [slots count]){
+        long long total=0; BOOL any=NO;
+        for(id slot in slots){
+            if([slot respondsToSelector:@selector(longLongValue)]){ total+=number(slot); any=YES; }
+        }
+        if(any) return [NSString stringWithFormat:@"%lld",total];
+    }
+    return nil;
+}
 - (void)openWallet {
     scratchLeft=-1; newFoil=NO;
     [self presentDetailAnimated:NO];
-    [self beginLayerTransition:detailNavigation.view entering:YES];
     detailPage.title=OCT(@"旧币",@"Coins");
     detailPage.pageAction=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refreshWallet)] autorelease];
     [self renderWallet];
@@ -3276,8 +3474,8 @@ static NSArray *reportList(NSDictionary *reply,int index){
     detailPage.navigationItem.titleView=nil;
     [detailPage setTopStrip:nil];
     [self hideFixedInput];
-    UIBarButtonItem *done=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeDetail)];
-    if(!detailPage.returnAction)detailPage.navigationItem.leftBarButtonItem=done; [done release];
+    UIBarButtonItem *done=ocCloseButton(self,@selector(closeDetail));
+    if(!detailPage.returnAction)detailPage.navigationItem.leftBarButtonItem=done;
     [self syncPadReturn];
     UIBarButtonItem *refresh=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refreshWallet)];
     detailPage.pageAction=refresh; [refresh release];
@@ -3336,7 +3534,7 @@ static NSArray *reportList(NSDictionary *reply,int index){
 }
 - (void)loadTitleCatalogCache {
     [titleItems release]; titleItems=[[NSMutableArray alloc] init];
-    titleCustomPrice=0; titleCatalogLoaded=NO;
+    titleCustomPrice=0; titlePriceValid=NO; titleCatalogLoaded=NO;
     NSDictionary *cache=[NSDictionary dictionaryWithContentsOfFile:[self titlesPath]];
     if(![cache isKindOfClass:[NSDictionary class]]) return;
     NSArray *entries=[cache objectForKey:@"entries"];
@@ -3451,6 +3649,7 @@ static NSArray *reportList(NSDictionary *reply,int index){
         UIView *footer=[[[UIView alloc] initWithFrame:CGRectMake(0,0,320,68)] autorelease];
         UISegmentedControl *create=[self whiteProfileButton:[NSString stringWithFormat:OCT(@"创建自定义称号 · %lld 旧币",@"Custom title · %lld coins"),titleCustomPrice] action:@selector(openCustomTitleForm)];
         create.frame=CGRectMake(13,13,294,42);
+        create.enabled=titlePriceValid;
         [footer addSubview:create];
         detailPage.tableView.tableFooterView=centeredPanel(footer);
     }
@@ -3472,8 +3671,46 @@ static NSArray *reportList(NSDictionary *reply,int index){
     [self refreshTitleCatalog];
 }
 - (void)openCustomTitleForm {
-    if(busy || !showingTitleCatalog) return;
-    [self openForm:@"titles.createCustom" title:OCT(@"创建自定义称号",@"Create a title") hint:OCT(@"输入称号名称",@"Enter title") parameters:[NSDictionary dictionaryWithObject:@"#4A90E2" forKey:@"color"]];
+    if(busy || !showingTitleCatalog || customTitleAlert) return;
+    if(!titlePriceValid || titleCustomPrice<=0){
+        [self refreshTitleCatalog];
+        [self notify:OCT(@"报价尚未确认",@"Price not confirmed")
+               message:OCT(@"请等待称号目录刷新后再创建。",@"Wait for the title catalog to refresh, then try again.")];
+        return;
+    }
+    UIAlertView *alert=[[UIAlertView alloc] initWithTitle:OCT(@"创建自定义称号",@"Create a title")
+        message:@"\n\n\n\n\n" delegate:self
+        cancelButtonTitle:OCT(@"取消",@"Cancel")
+        otherButtonTitles:OCT(@"确定",@"Confirm"),nil];
+    alert.tag=880;
+    customTitleAlert=[alert retain];
+    customTitleInput=[input(CGRectZero,OCT(@"输入称号名称",@"Enter title")) retain];
+    customTitleInput.returnKeyType=UIReturnKeyDone;
+    customTitleInput.delegate=self;
+    [alert addSubview:customTitleInput];
+    customTitleColors=[[UISegmentedControl alloc] initWithItems:titleColorNames()];
+    customTitleColors.segmentedControlStyle=UISegmentedControlStyleBar;
+    customTitleColors.selectedSegmentIndex=0;
+    [alert addSubview:customTitleColors];
+    [alert show];
+    [alert release];
+}
+- (void)clearPendingCustomTitle {
+    [pendingTitleName release];pendingTitleName=nil;
+    [pendingTitleColor release];pendingTitleColor=nil;
+    [pendingTitleToken release];pendingTitleToken=nil;
+    pendingTitlePrice=0;pendingTitleUID=0;
+}
+- (void)presentCustomTitleConfirmation {
+    if(![pendingTitleName length] || pendingTitlePrice<=0) return;
+    NSString *message=OCEnglish
+        ? [NSString stringWithFormat:@"Create \"%@\" for %lld coins?",pendingTitleName,pendingTitlePrice]
+        : [NSString stringWithFormat:@"确认花费 %lld 旧币创建称号“%@”吗？",pendingTitlePrice,pendingTitleName];
+    UIAlertView *confirm=[[UIAlertView alloc] initWithTitle:OCT(@"确认创建称号",@"Confirm custom title")
+        message:message delegate:self cancelButtonTitle:OCT(@"取消",@"Cancel")
+        otherButtonTitles:OCT(@"确认创建",@"Create"),nil];
+    confirm.tag=881;
+    [confirm show]; [confirm release];
 }
 - (UITableViewCell *)titleCellForTable:(UITableView *)view entry:(NSDictionary *)entry {
     UITableViewCell *cell=[view dequeueReusableCellWithIdentifier:@"titleEntry"];
@@ -3624,7 +3861,6 @@ static NSArray *reportList(NSDictionary *reply,int index){
 - (void)openSettings {
     if(detailNavigation || !token) return;
     [self presentDetailAnimated:NO];
-    [self beginLayerTransition:detailNavigation.view entering:YES];
     [self renderSettings];
     [self commitConversationTransition];
     if(!busy && !serviceRoleChecked) [self request:@"users.me" params:[NSDictionary dictionary]];
@@ -3645,7 +3881,7 @@ static NSArray *reportList(NSDictionary *reply,int index){
     logout.frame=CGRectMake(13,18,294,42);
     [footer addSubview:logout];
     detailPage.tableView.tableFooterView=centeredPanel(footer);
-    detailPage.navigationItem.leftBarButtonItem=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeDetail)] autorelease];
+    detailPage.navigationItem.leftBarButtonItem=ocCloseButton(self,@selector(closeDetail));
     [detailPage.tableView reloadData];
 }
 - (void)renderNotifications {
@@ -3669,17 +3905,26 @@ static NSArray *reportList(NSDictionary *reply,int index){
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(refreshDetail) object:nil];
     [self stopListMotion:detailPage.tableView];
     NSInteger child=detailPage.momentRoute;
+    BOOL returningToMini=miniShareSource && detailPage.returnAction==@selector(backFromDestinations);
     NSArray *parent=[detailParents lastObject];
     [detailPage pauseRows];
     [detailPage release];[detailRows release];
     detailPage=[[parent objectAtIndex:0] retain];detailRows=[[parent objectAtIndex:1] retain];
-    if([parent count]>2){
-        [detailAlphabetIndex release];detailAlphabetIndex=[[parent objectAtIndex:2] retain];
-    }
+    [detailAlphabetIndex release];
+    detailAlphabetIndex=[parent count]>2?[[parent objectAtIndex:2] retain]:nil;
     [detailParents removeLastObject];
-    [detailPage resumeRows:self reload:NO];
+    // Settings/General parent tables must reload after their child page is
+    // popped; otherwise a layout pass can leave the parent cells bound to the
+    // child's rows or to no rows at all, showing only the logout footer.
+    BOOL reloadSettingsParent=[detailPage.title isEqual:OCT(@"设置",@"Settings")] ||
+        [detailPage.title isEqual:OCT(@"通用",@"General")];
+    [detailPage resumeRows:self reload:reloadSettingsParent];
     // Restore content before popping. Keep the parent's navigation items intact during UIKit's transition.
-    if(child==2 || child==3){
+    if(returningToMini){
+        // The service immediately below this picker owns its own navigation
+        // item. The restored data page may be several levels further down.
+        miniShareSource=nil;
+    }else if(child==2 || child==3){
         if(child==3 && displayedMoment)[self restoreCommentBar];
         if(detailPage.feedRevision!=momentsRevision) {
             [self renderMoments:[self currentMoments]];
@@ -3701,7 +3946,6 @@ static NSArray *reportList(NSDictionary *reply,int index){
 - (void)prepareSettingsChild:(NSString *)title {
     if(!detailNavigation){
         [self presentDetailAnimated:NO];
-        [self beginLayerTransition:detailNavigation.view entering:YES];
         detailPage.title=readableEmoji(title);return;
     }
     [self prepareDetailChild:title];
@@ -3725,10 +3969,15 @@ static NSArray *reportList(NSDictionary *reply,int index){
     }else [self commitConversationTransition];
 }
 - (void)navigationController:(UINavigationController *)navController willShowViewController:(UIViewController *)page animated:(BOOL)animated {
+#if OC_MODERN_SDK
+    // Stage before the page can receive a switch event, including native pops.
+    if(tabletLayout && navController==detailNavigation)[self stagePadMasterForPage:page];
+#endif
     if(navController!=detailNavigation || page==detailPage || nativeReturning || !detailPage.returnAction)return;
     // Never consume a service push, modal picker or editor dismissal as a data-page pop.
     id parent=(detailPage.returnAction==@selector(backToGroupDetail) && groupParent)?groupParent:([detailParents count]?[[detailParents lastObject] objectAtIndex:0]:nil);
     if(detailPage.momentRoute==4 && noticeSource)parent=noticeSource;
+    if(miniShareSource && detailPage.returnAction==@selector(backFromDestinations))parent=miniShareSource;
     if(parent!=page)return;
     SEL action=detailPage.returnAction;
     nativeReturning=YES;
@@ -3824,7 +4073,14 @@ static NSArray *reportList(NSDictionary *reply,int index){
     [detailRows addObject:[NSDictionary dictionaryWithObjectsAndKeys:title,@"title",value ?: @"",@"preview",action ?: @"",@"action",identifier ?: [NSNumber numberWithInt:0],@"id",nil]];
 }
 - (void)closeDetail {
-    if(!detailNavigation || transitioningPage)return;
+    if(!detailNavigation)return;
+    if(detailOverlay && tabletLayout && !detailPage.returnAction && !showingMoments && !showingTitleCatalog){
+        if(conversationTransition || transitioningPage)[self finishConversationTransition];
+        if(transitioningPage)transitioningPage=NO;
+        if(detailNavigation)[self slideDetailOut];
+        return;
+    }
+    if(transitioningPage)return;
     if(detailOverlay && !detailPage.returnAction && !showingMoments && !showingTitleCatalog){ [self slideDetailOut];return; }
     if(showingTitleCatalog) { [self returnToWallet]; return; }
     if(showingMoments) { [self closeMoments]; return; }
@@ -3832,15 +4088,8 @@ static NSArray *reportList(NSDictionary *reply,int index){
 }
 - (void)dismissDetailAnimated:(BOOL)animated {
     if(!detailNavigation) return;
-    deferOverlayAttach=NO;
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(settleOverlay:) object:detailNavigation.view];
     if(inboxOpen){inboxOpen=NO;noticeDue=[NSDate timeIntervalSinceReferenceDate]+15;}
-    if(slidingOut){
-        screen.userInteractionEnabled=YES;transitioningPage=NO;
-#if OC_MODERN_SDK
-        if(tabletLayout)for(UIView *view in padPane.subviews)[view.layer removeAnimationForKey:@"ocPaneReturn"];
-#endif
-    }
+    miniShareSource=nil;
     slidingOut=NO;feedDirty=feedInitial=feedRequested=feedToTop=NO;
     [noticeSnapshot release];noticeSnapshot=nil;noticeSource=nil;
     [exportTicket release];exportTicket=nil;
@@ -3849,9 +4098,6 @@ static NSArray *reportList(NSDictionary *reply,int index){
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fetchScratchState) object:nil];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(submitTicket) object:nil];
     newFoil=scratchPending=NO;
-    if(detailOverlay && !conversationTransition && transitioningPage){
-        screen.userInteractionEnabled=YES;transitioningPage=NO;overlayEntering=NO;
-    }
     detailNavigation.delegate=nil;
     [self stopListMotion:detailPage.tableView];
     [detailPage pauseRows];
@@ -3869,17 +4115,13 @@ static NSArray *reportList(NSDictionary *reply,int index){
     [detailImageScope release]; detailImageScope=nil;
 #if OC_MODERN_SDK
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(reconcilePadPage:) object:detailNavigation];
-    if(padClose && [detailNavigation.viewControllers count]){
-        UINavigationItem *rootItem=[[detailNavigation.viewControllers objectAtIndex:0] navigationItem];
-        if(rootItem.leftBarButtonItem==padClose || rootItem.leftBarButtonItem==padBack)rootItem.leftBarButtonItem=nil;
-    }
-    [padReturnItem release];padReturnItem=nil;
     [padShade removeFromSuperview];[padShade release];padShade=nil;padSheet=nil;
 #endif
     if(detailOverlay) [detailNavigation.view removeFromSuperview];
     else [photoPresenter dismissModalViewControllerAnimated:(animated && ocMotion)];
-    detailOverlay=overlayEntering=NO;
+    detailOverlay=NO;
     [detailNavigation autorelease]; detailNavigation=nil;
+    [padDetailKey release]; padDetailKey=nil;
 #if OC_MODERN_SDK
     if(tabletLayout){
         if(!chat && ![self splitPad]){[self layoutPadColumns];[self layout:NO];}
@@ -3943,12 +4185,16 @@ static NSArray *reportList(NSDictionary *reply,int index){
 }
 - (void)presentDetail {
     if(detailNavigation)return;
+    // Independent phone pickers remain modal. A tablet always presents in place.
     BOOL inPane=tabletLayout && token;
     [self presentDetailAnimated:!inPane];
-    if(inPane){
-        [self beginLayerTransition:detailNavigation.view entering:YES];
-        [self commitConversationTransition];
-    }
+    // On iPad the caller commits after installing the picker contents.
+}
+- (void)presentProfileRoot {
+    BOOL opening=detailNavigation==nil;
+    if(opening)[self presentDetailAnimated:NO];
+    [self renderDetail];
+    if(opening)[self commitConversationTransition];
 }
 - (void)presentDetailAnimated:(BOOL)animated {
     [self presentDetailAnimated:animated root:nil];
@@ -3962,36 +4208,42 @@ static NSArray *reportList(NSDictionary *reply,int index){
     detailPage=[[OldChatDetailPage alloc] init];
     detailPage.tableView.delegate=self;
     detailPage.tableView.dataSource=self;
-    UIBarButtonItem *done=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeDetail)];
-    if(!detailPage.returnAction)detailPage.navigationItem.leftBarButtonItem=done; [done release];
+    UIBarButtonItem *done=ocCloseButton(self,@selector(closeDetail));
+    if(!detailPage.returnAction)detailPage.navigationItem.leftBarButtonItem=done;
     detailNavigation=[[OCNavigation alloc] initWithRootViewController:root ?: detailPage];
     detailNavigation.delegate=self;
     detailNavigation.navigationBar.tintColor=bar.tintColor;
     detailOverlay=!animated;
+#if OC_MODERN_SDK
+    // A placeholder pane is kept at the right-column geometry even in compact
+    // portrait. Re-layout before mounting a detail overlay so a single-column
+    // overlay still covers the whole screen rather than only the old right
+    // column.
+    if(detailOverlay && tabletLayout)[self layoutPadColumns];
+#endif
     if(detailOverlay) {
+        // Choose the live viewport before attaching the destination. The
+        // navigation controller itself has no window at this point.
+        if(!transitioningPage)[self beginConversationTransition:YES];
         UIView *page=detailNavigation.view;
 #if OC_MODERN_SDK
         if(tabletLayout){
-            padShade=[[UIView alloc] initWithFrame:screen.bounds];
+            padShade=[[UIView alloc] initWithFrame:padStage.bounds];
             page.backgroundColor=screen.backgroundColor;
             padSheet=[[[UIView alloc] initWithFrame:padShade.bounds] autorelease];
             padSheet.autoresizingMask=UIViewAutoresizingNone;padSheet.clipsToBounds=YES;
             [padShade addSubview:padSheet];
             page.autoresizingMask=UIViewAutoresizingNone;
+            page.frame=padSheet.bounds;
             [padSheet addSubview:page];
-            deferOverlayAttach=!transitioningPage && ocMotion && !changingMaster;
-            if(!deferOverlayAttach){
-                [screen addSubview:padShade];
-                [self layoutPadOverlay];
-            }
+            [self layoutPadOverlay];
         }else
 #endif
         {
-            page.frame=screen.frame;
+            page.frame=screen.bounds;
             page.backgroundColor=[UIColor groupTableViewBackgroundColor];
-            [window addSubview:page];
+            [screen addSubview:page];
         }
-        overlayEntering=!transitioningPage;
     } else {
 #if OC_MODERN_SDK
         if(tabletLayout)detailNavigation.modalPresentationStyle=UIModalPresentationFormSheet;
@@ -4063,7 +4315,7 @@ static NSArray *reportList(NSDictionary *reply,int index){
     if(sender.tag==1 && detailGroup) { confirmTag=26; title=OCT(@"解散群聊",@"Disband group"); verb=OCT(@"解散",@"Disband"); message=OCT(@"解散后所有成员都会退出该群。",@"All members will leave this group."); }
     else if(sender.tag==2 && detailUser) { confirmTag=22; title=OCT(@"删除好友",@"Remove friend"); message=OCT(@"确定解除好友关系？",@"Remove this friend?"); }
     else if(sender.tag==3 && displayedMoment) { confirmTag=23; title=OCT(@"删除动态",@"Delete post"); }
-    else if(sender.tag==4 && detailGroup) { confirmTag=27; title=OCT(@"退出群聊",@"Leave group"); verb=OCT(@"退出",@"Sign out"); message=OCT(@"确定退出这个群聊？",@"Leave this group?"); }
+    else if(sender.tag==4 && detailGroup) { confirmTag=27; title=OCT(@"退出群聊",@"Leave group"); verb=OCT(@"退出",@"Leave"); message=OCT(@"确定退出这个群聊？",@"Leave this group?"); }
     if(!confirmTag) return;
     UIAlertView *alert=[[UIAlertView alloc] initWithTitle:title message:message delegate:self cancelButtonTitle:OCT(@"取消",@"Cancel") otherButtonTitles:verb,nil];
     alert.tag=confirmTag; [alert show]; [alert release];
@@ -4129,8 +4381,8 @@ static NSArray *reportList(NSDictionary *reply,int index){
     if(!profileSectionStarts) profileSectionStarts=[[NSMutableArray alloc] init];
     [profileSectionStarts removeAllObjects];
     [detailClearChat release]; detailClearChat=nil;
-    UIBarButtonItem *done=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeDetail)];
-    if(!detailPage.returnAction)detailPage.navigationItem.leftBarButtonItem=done; [done release];
+    UIBarButtonItem *done=ocCloseButton(self,@selector(closeDetail));
+    if(!detailPage.returnAction)detailPage.navigationItem.leftBarButtonItem=done;
     [self syncPadReturn];
     if(detailUser) {
         if(momentAuthorDetail || detailOriginGroup) {
@@ -4270,8 +4522,7 @@ static NSArray *reportList(NSDictionary *reply,int index){
     }
     [detailGroup release]; detailGroup=nil;
     [detailUser release]; detailUser=[[NSNumber alloc] initWithLongLong:profileID];
-    [self presentDetail];
-    [self renderDetail];
+    [self presentProfileRoot];
     if(memberProfile)[self pushDetailChild];
     if(![[NSFileManager defaultManager] fileExistsAtPath:[self detailPath:@"user" identifier:detailUser]]) [self refreshDetail];
 }
@@ -4298,8 +4549,7 @@ static NSArray *reportList(NSDictionary *reply,int index){
     if(number(peer)>0) { [self openUserDetail:peer]; return; }
     if(number([activeDialog objectForKey:@"type"])!=2) return;
     detailGroup=[chat retain];
-    [self presentDetail];
-    [self renderDetail];
+    [self presentProfileRoot];
     NSDictionary *info=[NSDictionary dictionaryWithContentsOfFile:[self detailPath:@"group" identifier:detailGroup]];
     if(!info || ![info objectForKey:@"my_role"] || number([[info objectForKey:@"chat"] objectForKey:@"members_ver"])<number([activeDialog objectForKey:@"members_ver"])) [self refreshDetail];
 }
@@ -4377,8 +4627,8 @@ static NSArray *reportList(NSDictionary *reply,int index){
         if(!nativeReturning)[detailNavigation popViewControllerAnimated:ocMotion];
         [outgoing release];return;
     }
-    UIBarButtonItem *done=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeDetail)];
-    if(!detailPage.returnAction)detailPage.navigationItem.leftBarButtonItem=done; [done release];
+    UIBarButtonItem *done=ocCloseButton(self,@selector(closeDetail));
+    if(!detailPage.returnAction)detailPage.navigationItem.leftBarButtonItem=done;
     detailPage.title=OCT(@"群资料",@"Group info");
     [self renderDetail];
 }
@@ -4791,6 +5041,8 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
         }
         [self resetAdminPicker];return;
     }
+    if(alert.tag==880) { [customTitleInput resignFirstResponder]; return; }
+    if(alert.tag==881) return;
     if(alert.tag==40) { [contactAlertInput resignFirstResponder]; return; }
     if(index==alert.cancelButtonIndex) {
         if(alert.tag==47) { [pendingPacket release]; pendingPacket=nil; }
@@ -4851,8 +5103,15 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
     }
     if(alert.tag==1) [self request:@"friends.request" params:[NSDictionary dictionaryWithObject:friendID forKey:@"to_user_id"]];
     else if(alert.tag==3) {
+        if(!token || busy || suspendingAccount || chat)return;
+        NSString *ticket=[[token copy] autorelease];
         if(detailNavigation) [self dismissDetailAnimated:NO];
         [self back];
+        // Only an explicit successful local logout revokes this particular ticket.
+        if(!token && !networkUnavailable){
+            NSArray *job=[NSArray arrayWithObjects:ticket,[NSNumber numberWithUnsignedInteger:pollEpoch],nil];
+            [NSThread detachNewThreadSelector:@selector(revokeTicket:) toTarget:self withObject:job];
+        } else if(!token) [self setStatus:OCT(@"仅已在本机退出",@"Signed out locally only")];
     }
     else if(alert.tag==44 || alert.tag==45) {
         if(exporting || readingHistory || avatarLoading || bitmapLoading || transfer) {
@@ -4923,10 +5182,11 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
     if(downloadingFile) {
         [downloadName release]; downloadName=[attachmentName(item) copy];
         file=cachedAttachmentName(uid,mid,downloadName);
+        file=existingAttachment([OCDataRoot() stringByAppendingPathComponent:@"Documents"],uid,mid,file) ?: file;
     }
     [destination release];
     destination=[[[OCDataRoot() stringByAppendingPathComponent:@"Documents"] stringByAppendingPathComponent:file] copy];
-    if([[NSFileManager defaultManager] fileExistsAtPath:destination]) {
+    if(downloadingFile?regularAttachment(destination):[[NSFileManager defaultManager] fileExistsAtPath:destination]) {
         [self presentDownloadedMedia];
         return;
     }
@@ -4953,6 +5213,7 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
     [request setHTTPShouldHandleCookies:NO];
     [request setHTTPMethod:head?@"HEAD":@"GET"];
     transfer=[[NSURLConnection alloc] initWithRequest:request delegate:self];
+    if(transfer && !head)OCNetAdd(OCNetOrigGET,1);
     if(!transfer) {
         [self setBusy:NO];
         if(viewingMomentImage){[self useMomentThumb:OCT(@"无法连接到媒体服务器",@"Media server unavailable")];return;}
@@ -5160,6 +5421,7 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
     [self presentDownloadedMedia];
 }
 - (void)connection:(NSURLConnection *)conn didReceiveResponse:(NSURLResponse *)response {
+    if(ocUpdateConnection && conn==ocUpdateConnection){ocUpdateConnectionResponse(conn,response);return;}
     if(conn!=transfer) return;
     if(![response isKindOfClass:[NSHTTPURLResponse class]] || [(NSHTTPURLResponse *)response statusCode]!=200) { [self finishTransfer:OCT(@"媒体请求失败",@"Media request failed")]; return; }
     long long length=[response expectedContentLength];
@@ -5176,6 +5438,7 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
     else { [transferBuffer release]; transferBuffer=[[NSMutableData alloc] init]; }
 }
 - (void)connection:(NSURLConnection *)conn didReceiveData:(NSData *)data {
+    if(ocUpdateConnection && conn==ocUpdateConnection){ocUpdateConnectionData(data);return;}
     if(conn!=transfer || checkingSize) return;
     receivedBytes+=[data length];
     if(receivedBytes>(downloadingVoice?2097152:((downloadingMovie || downloadingFile)?32LL*1024*1024:8388608)) || (expected>0 && receivedBytes>expected)) { [self finishTransfer:OCT(@"媒体超过大小限制",@"Media size limit exceeded")]; return; }
@@ -5191,9 +5454,11 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
     }
 }
 - (void)connection:(NSURLConnection *)conn didFailWithError:(NSError *)error {
+    if(ocUpdateConnection && conn==ocUpdateConnection){ocUpdateConnectionFailed();return;}
     if(conn==transfer) [self finishTransfer:OCT(@"下载失败，请重试",@"Download failed. Retry.")];
 }
 - (void)connectionDidFinishLoading:(NSURLConnection *)conn {
+    if(ocUpdateConnection && conn==ocUpdateConnection){ocUpdateConnectionFinished();return;}
     if(conn==transfer) [self finishTransfer:nil];
 }
 - (NSCachedURLResponse *)connection:(NSURLConnection *)c willCacheResponse:(NSCachedURLResponse *)r { return nil; }
@@ -5232,7 +5497,7 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
     // stack stays in place, including its Back item and scroll offset.
     UIViewController *host=tabletLayout?photoPresenter:source;
     if(!host || host.modalViewController)return;
-    viewer.navigationItem.leftBarButtonItem=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeImage)] autorelease];
+    viewer.navigationItem.leftBarButtonItem=ocCloseButton(self,@selector(closeImage));
     previewPanel=viewer.view;
     [self presentMediaPage:viewer from:host];
     if(!mediaNavigation)previewPanel=nil;
@@ -5321,7 +5586,9 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
 - (void)switchAlbum:(UISegmentedControl *)selector {
     if(!albumPanel || albumForDraft || !chat || !mediaNavigation)return;
     BOOL stickers=selector.selectedSegmentIndex==1;
+#if !OC_MODERN_SDK
     mediaNavigation.topViewController.navigationItem.rightBarButtonItem=stickers?nil:[self otherAlbums];
+#endif
     albumGrid.hidden=stickers;
     if(stickers) {
         [albumSpinner stopAnimating];
@@ -5348,7 +5615,7 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
 - (void)openFreshAlbum { [self openFreshAlbumForDraft:NO]; }
 - (void)openFreshAlbumForDraft:(BOOL)draft {
     if(mediaNavigation || photoPicker || (!emojiMode && (draft?!momentDraft:!chat))) return;
-    if(draft) [momentDraft resignFirstResponder]; else [text resignFirstResponder];
+    if(draft) [momentDraft resignFirstResponder]; else [self composerResign];
 #if OC_MODERN_SDK
     if(draft){
         // This editor is already on a navigation stack. Present just the native picker.
@@ -5367,7 +5634,9 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
     UIViewController *page=[self mediaPage:OCT(@"相册",@"Photos") view:albumPanel];
     UIBarButtonItem *cancel=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel target:self action:@selector(closeFreshAlbum)];
     page.navigationItem.leftBarButtonItem=cancel;
+#if !OC_MODERN_SDK
     page.navigationItem.rightBarButtonItem=[self otherAlbums];
+#endif
     if(emojiMode==2){
         page.title=OCT(@"选择图片",@"Select photos");
         page.navigationItem.rightBarButtonItem=[[[UIBarButtonItem alloc] initWithTitle:OCT(@"添加",@"Add") style:UIBarButtonItemStyleDone target:self action:@selector(importSelectedEmoji)] autorelease];
@@ -5376,18 +5645,25 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
     else if(emojiMode==1)page.title=OCT(@"选择投稿图片",@"Choose a sticker");
     else if(!draft)page.navigationItem.titleView=[self attachmentTabs:OCT(@"图片",@"Photo") other:OCT(@"表情",@"Stickers") action:@selector(switchAlbum:)];
     [cancel release];
+#if OC_MODERN_SDK
+    OCPhotoGrid *choices=[[[OCPhotoGrid alloc] initWithFrame:albumPanel.bounds] autorelease];
+    albumGrid=choices;
+    page.navigationItem.rightBarButtonItem=nil;
+    UIButton *choose=button(CGRectZero,OCT(@"从相册选择照片",@"Choose from Photos"),self,@selector(openSystemAlbums));
+    choose.tag=OCAlbumChooseTag;
+    [choices addSubview:choose];
+#else
     albumGrid=[[[UIScrollView alloc] initWithFrame:albumPanel.bounds] autorelease];
+    albumSpinner=[[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleGray] autorelease];
+    albumSpinner.center=CGPointMake(160,108);
+#endif
     albumGrid.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
     [albumPanel addSubview:albumGrid];
-    albumSpinner=[[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleGray] autorelease];
-    albumSpinner.center=CGPointMake(160,108); [albumPanel addSubview:albumSpinner]; [albumSpinner startAnimating];
+    if(albumSpinner){[albumPanel addSubview:albumSpinner];[albumSpinner startAnimating];}
     [self presentMediaPage:page from:(draft || emojiMode)?[detailNavigation topViewController]:photoPresenter];
+    if(!mediaNavigation){[self closeFreshAlbum];return;}
 #if OC_MODERN_SDK
-    // MobileInstallation does not grant direct read access to the DCIM tree.
-    [albumSpinner stopAnimating];
-    page.navigationItem.rightBarButtonItem=nil;
-    UIButton *choose=button(CGRectMake(10,12,300,44),OCT(@"从相册选择照片",@"Choose from Photos"),self,@selector(openSystemAlbums));
-    [albumGrid addSubview:choose];
+    [choices configureCount:0 more:NO];
 #else
     [NSThread detachNewThreadSelector:@selector(scanAlbum:) toTarget:self withObject:[NSNumber numberWithUnsignedInteger:albumScanGeneration]];
 #endif
@@ -5497,7 +5773,7 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
 }
 - (void)choosePhotoSource:(UIImagePickerControllerSourceType)source {
     if(photoPicker || ![UIImagePickerController isSourceTypeAvailable:source]) { [self showMediaNotice:OCT(@"相册不可用",@"Photos unavailable")]; return; }
-    [text resignFirstResponder];
+    [self composerResign];
     photoPicker=[[UIImagePickerController alloc] init];
     photoPicker.delegate=self;
     photoPicker.sourceType=source;
@@ -5513,8 +5789,12 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
         if(!albumPopover){[self imagePickerControllerDidCancel:photoPicker];return;}
         albumPopover.delegate=self;
         UIView *host=pickerHost.view;
-        UIView *tile=pickerForDraft?[draftPhotoGrid viewWithTag:700+[draftPhotos count]]:nil;
-        CGRect anchor=tile?[tile convertRect:tile.bounds toView:host]:CGRectMake(CGRectGetMidX(host.bounds)-10,44,20,22);
+        UIView *tile=pickerForDraft?[draftPhotoGrid viewWithTag:700+[draftPhotos count]]:[albumGrid viewWithTag:OCAlbumChooseTag];
+        if(!host.window || !tile.window || tile.window!=host.window){
+            [self imagePickerControllerDidCancel:photoPicker];return;
+        }
+        CGRect anchor=CGRectIntersection([tile convertRect:tile.bounds toView:host],host.bounds);
+        if(CGRectIsNull(anchor) || CGRectIsEmpty(anchor)){[self imagePickerControllerDidCancel:photoPicker];return;}
         [albumPopover presentPopoverFromRect:anchor inView:host permittedArrowDirections:UIPopoverArrowDirectionAny animated:ocMotion];
         return;
     }
@@ -5631,7 +5911,7 @@ static BOOL canManageMember(long long actor,long long target,int rank,NSDictiona
     if(!payload) return;
     NSMutableDictionary *params=[NSMutableDictionary dictionaryWithDictionary:payload];
     [params setObject:chat forKey:@"chat_id"];
-    [params setObject:[NSNumber numberWithUnsignedInt:1+arc4random()%2147483647] forKey:@"random_id"];
+    [params setObject:pendingID() forKey:@"random_id"];
     [self queueChatItem:params];
 }
 - (NSDictionary *)payloadForPhoto:(UIImage *)image draft:(BOOL)draft {
@@ -5786,27 +6066,27 @@ static NSString *localEmojiName(NSData *data,long long account) {
     UIScrollView *old=(UIScrollView *)[stickerPanel viewWithTag:806];
     CGFloat savedOffset=old?old.contentOffset.y:0;
     [old removeFromSuperview];
-    UIScrollView *grid=[[[UIScrollView alloc] initWithFrame:stickerPanel.bounds] autorelease];
+    OCPhotoGrid *grid=[[[OCPhotoGrid alloc] initWithFrame:stickerPanel.bounds] autorelease];
     grid.tag=806;
     grid.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
     if(!stickerLimit)stickerLimit=24;
     NSUInteger count=MIN(stickerLimit,[stickerChoices count]);
-    CGFloat end=12+((count+3)/4)*78;
-    if(count<[stickerChoices count]){
-        UIButton *more=button(CGRectMake(8,end,304,40),OCT(@"加载更多表情",@"Load more stickers"),self,@selector(moreStickers));
-        [grid addSubview:more];end+=50;
+    BOOL hasMore=count<[stickerChoices count];
+    if(hasMore){
+        UIButton *more=button(CGRectZero,OCT(@"加载更多表情",@"Load more stickers"),self,@selector(moreStickers));
+        more.tag=OCStickerMoreTag;[grid addSubview:more];
     }
-    grid.contentSize=CGSizeMake(320,end);
-    grid.contentOffset=CGPointMake(0,MIN(MAX(0,savedOffset),MAX(0,end-grid.bounds.size.height)));
     if(!count) {
         UIView *empty=backgroundHint(editingStickers?OCT(@"点右上角“批量添加”，从相册选择图片",@"Tap Add Photos to select images."):OCT(@"打开聊天图片后，点“收藏表情”即可添加",@"Open a chat photo and tap Favorite."));
         [grid addSubview:empty];
     }
     [stickerPanel addSubview:grid];
+    [grid configureCount:count more:hasMore];
+    grid.contentOffset=CGPointMake(0,MIN(MAX(0,savedOffset),MAX(0,grid.contentSize.height-grid.bounds.size.height)));
     if(count)[self performSelector:@selector(renderStickerBatch:) withObject:[NSArray arrayWithObjects:grid,[NSNumber numberWithInt:0],nil] afterDelay:.01];
 }
 - (void)renderStickerBatch:(NSArray *)step {
-    UIScrollView *grid=[step objectAtIndex:0];
+    OCPhotoGrid *grid=[step objectAtIndex:0];
     if(!stickerPanel || grid.superview!=stickerPanel)return;
     NSUInteger start=number([step objectAtIndex:1]);
     NSString *folder=[OCDataRoot() stringByAppendingPathComponent:@"Documents"];
@@ -5816,7 +6096,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
         NSString *path=[folder stringByAppendingPathComponent:[stickerChoices objectAtIndex:i]];
         NSAutoreleasePool *tilePool=[[NSAutoreleasePool alloc] init];
         UIImage *image=safeImageFile(path)?[UIImage imageWithContentsOfFile:path]:nil;
-        UIButton *tile=button(CGRectMake(8+(i%4)*78,8+(i/4)*78,70,70),image?nil:OCT(@"已移除",@"Removed"),self,@selector(selectSticker:));
+        UIButton *tile=button([grid tileFrame:i],image?nil:OCT(@"已移除",@"Removed"),self,@selector(selectSticker:));
         tile.tag=(NSInteger)i+1;
         if(image) {
             [self addStickerThumb:image to:tile];
@@ -5867,6 +6147,10 @@ static NSString *localEmojiName(NSData *data,long long account) {
         }
         if(plainValue(v)) [info setObject:v forKey:key];
     }
+    id coinValue=[r objectForKey:@"coins"] ?: [profile objectForKey:@"coins"] ?:
+        [r objectForKey:@"balance"] ?: [profile objectForKey:@"balance"];
+    if(![info objectForKey:@"coin_balance"] && coinValue && [coinValue respondsToSelector:@selector(longLongValue)])
+        [info setObject:[NSNumber numberWithLongLong:number(coinValue)] forKey:@"coin_balance"];
     for(NSString *key in [NSArray arrayWithObjects:@"presence_mode",@"presence_text",nil]){
         id value=[r objectForKey:key] ?: [profile objectForKey:key] ?: [[meProfile objectForKey:@"user"] objectForKey:key];
         if([value isKindOfClass:[NSString class]])[profile setObject:value forKey:key];
@@ -5888,14 +6172,32 @@ static NSString *localEmojiName(NSData *data,long long account) {
         id uidValue=[profile objectForKey:@"uid"] ?: [profile objectForKey:@"user_id"] ?: [profile objectForKey:@"id"];
         long long newUID=[uidValue respondsToSelector:@selector(longLongValue)]?[uidValue longLongValue]:0;
         if(newUID<=0) { [self setStatus:OCT(@"登录响应缺少账号编号",@"Missing account ID")]; return; }
-        inboxOpen=inboxReadPending=inboxReadInFlight=NO;inboxReadFloor=0;++inboxGeneration;noticeDue=0;chatUnread=noticeUnread=0;badgeKnown=NO;[self discardFeed];[self stopPresence]; [token release]; token=[key copy];
+        inboxOpen=inboxReadPending=inboxReadInFlight=NO;inboxReadFloor=0;++inboxGeneration;noticeDue=0;chatUnread=noticeUnread=0;badgeKnown=NO;feedDue=0;feedFailures=0;[self discardFeed];[self stopPresence]; [token release]; token=[key copy];
         if(uid!=newUID){[meProfile release];meProfile=nil;}
         uid=newUID;
-        [self restoreSync];[self scheduleCleanup];
+        [self restoreSync];
+        // The worker checks SQLite delivery and initialized state first. A
+        // valid zero is a real baseline. Never overwrite an older checkpoint.
+        id initialPTS=[r objectForKey:@"pts"];
+        if(OCValidCursor(initialPTS) && !OCValidCursor([syncMeta objectForKey:@"pts"])){
+            [syncMeta setObject:initialPTS forKey:@"pts"];
+            saveCache(syncMeta,[self syncPath]);
+        }
+        [self scheduleCleanup];
         [self storeAccountResult:r]; saveCache(meProfile,[cacheRoot stringByAppendingPathComponent:[NSString stringWithFormat:@"me-%lld.plist",uid]]);
         sessionReadDeferred=NO;
         saveCode=saveSession(token,uid);
         sessionUnsaved=saveCode!=errSecSuccess;
+        // Never leave a previous account's primary slot behind after a
+        // session-only login; otherwise a later logout of this account
+        // would silently restore the other account on next launch.
+        if(sessionUnsaved){
+            OSStatus cleanup=SecItemDelete((CFDictionaryRef)sessionQuery());
+            if(cleanup!=errSecSuccess && cleanup!=errSecItemNotFound){
+                sessionStatus(@"primary-cleanup",cleanup);
+                [self notify:OCT(@"登录状态未保存",@"Session not saved") message:OCT(@"无法清除之前的登录信息，重启后请核对账号。",@"Previous credentials may remain. Check the account on restart.")];
+            }
+        }
         [previousAccountToken release]; previousAccountToken=nil; previousAccountUID=0;
         if(!sessionUnsaved) [self rememberAccount];
         [self showPage:OCT(@"旧聊",@"OldChat")];
@@ -5906,46 +6208,33 @@ static NSString *localEmojiName(NSData *data,long long account) {
 - (void)registerUser { [self service:@"auth.register" title:OCT(@"注册账号",@"Sign up") data:nil]; }
 - (void)recoverUser { [self service:@"recover" title:OCT(@"找回账号与密码",@"Recover account") data:nil]; }
 - (void)slideDetailOut {
-    if(!detailNavigation || transitioningPage) return;
-    if(!detailOverlay || !ocMotion) { [self dismissDetailAnimated:ocMotion]; return; }
-    UIView *page=detailNavigation.view;
-#if OC_MODERN_SDK
-    // Keep the actual page alive until the slide settles. Animate the
-    // siblings in pane coordinates, never the divider or master list.
-    if(tabletLayout && [self splitPad]){
-        for(UIView *source in padPane.subviews){
-            if(source==padShade || source.hidden || (!chat && source!=padEmpty))continue;
-            CABasicAnimation *reveal=[CABasicAnimation animationWithKeyPath:@"position.x"];
-            // Native pop-style parallax: the revealed root only travels about
-            // a third of the pane width; it never flies in from offscreen.
-            reveal.fromValue=[NSNumber numberWithFloat:source.layer.position.x-page.bounds.size.width*.3f];
-            reveal.toValue=[NSNumber numberWithFloat:source.layer.position.x];
-            reveal.duration=.26;
-            reveal.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-            [source.layer addAnimation:reveal forKey:@"ocPaneReturn"];
-        }
-    }
-#endif
+    if(!detailNavigation || transitioningPage)return;
+    if(!detailOverlay || !ocMotion){[self dismissDetailAnimated:ocMotion];return;}
     [self stopListMotion:detailPage.tableView];
-    slidingOut=YES;transitioningPage=YES; page.userInteractionEnabled=NO; screen.userInteractionEnabled=NO;
-    [self performSelector:@selector(settleOverlay:) withObject:page afterDelay:.55];
-    [UIView beginAnimations:nil context:page];
-    [UIView setAnimationDuration:.26];
-    [UIView setAnimationCurve:UIViewAnimationCurveEaseInOut];
-    [UIView setAnimationDelegate:self];
-    [UIView setAnimationDidStopSelector:@selector(detailSlideStopped:finished:context:)];
-    page.transform=CGAffineTransformMakeTranslation(tabletLayout?page.bounds.size.width:screen.bounds.size.width,0);
-    [UIView commitAnimations];
-}
-- (void)detailSlideStopped:(NSString *)name finished:(NSNumber *)finished context:(void *)ctx {
-    if(!detailNavigation || ctx!=detailNavigation.view || !slidingOut)return;
-    [self dismissDetailAnimated:NO];
-    screen.userInteractionEnabled=YES; transitioningPage=NO;
-    [self scheduleMedia];
+    [self beginConversationTransition:NO];
+    if(!conversationTransition){[self dismissDetailAnimated:NO];return;}
+    // Remove the outgoing layer in the same transaction as the pop. Keep its
+    // controller and data alive until completion, even on interrupted rotation.
+    slidingOut=YES;
+#if OC_MODERN_SDK
+    if(tabletLayout){
+        [padShade removeFromSuperview];
+        if(!chat && ![self splitPad])padPane.hidden=YES;
+    }else
+#endif
+        [detailNavigation.view removeFromSuperview];
+    [self commitConversationTransition];
 }
 - (void)closeServices {
-    if(!detailNavigation || transitioningPage) return;
-    [self slideDetailOut];
+    if(!detailNavigation) return;
+    if(detailOverlay && tabletLayout){
+        if(conversationTransition || transitioningPage)[self finishConversationTransition];
+        if(transitioningPage)transitioningPage=NO;
+        if(detailNavigation)[self slideDetailOut];
+    }else{
+        if(transitioningPage) return;
+        [self slideDetailOut];
+    }
     if(contactsDirty)[self performSelector:@selector(refreshContactsIfStale) withObject:nil afterDelay:.45];
 }
 - (void)service:(NSString *)route title:(NSString *)name data:(NSDictionary *)data {
@@ -5955,11 +6244,10 @@ static NSString *localEmojiName(NSData *data,long long account) {
     if(detailNavigation) [detailNavigation pushViewController:page animated:ocMotion];
     else {
         BOOL phoneSheet=!tabletLayout && ([route isEqual:@"invites"] || [route isEqual:@"friendRequests"] || [route isEqual:@"momentInbox"]);
-        page.navigationItem.leftBarButtonItem=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closeServices)] autorelease];
+        page.navigationItem.leftBarButtonItem=ocCloseButton(self,@selector(closeServices));
         if(phoneSheet){(void)page.view;[page.view setNeedsLayout];[page.view layoutIfNeeded];}
         [self presentDetailAnimated:phoneSheet root:page];
         if(phoneSheet) { [page release]; return; }
-        [self beginLayerTransition:detailNavigation.view entering:YES];
         [self commitConversationTransition];
     }
     [page release];
@@ -5976,6 +6264,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
         NSDictionary *one=momentPage(singleMomentPage(result,number(post)));
         if(!postWithID(one,number(post))){[self showMediaNotice:OCT(@"动态暂不可用",@"Post unavailable")];return;}
         // Keep a post outside the cached feed window separate from pagination.
+        [self resetNoticeComment];
         noticeSource=source;
         [noticeSnapshot release];noticeSnapshot=[one retain];
         [displayedMoment release];displayedMoment=[post retain];
@@ -5994,17 +6283,19 @@ static NSString *localEmojiName(NSData *data,long long account) {
     }
     if([method isEqual:@"!shareMini"]) {
         NSString *key=field(result,@"app_id");
-        if(![key length] || !detailNavigation || [detailNavigation.viewControllers containsObject:detailPage])return;
+        UIViewController *source=detailNavigation.topViewController;
+        if(![key length] || ![source isKindOfClass:[OCServicePage class]] || miniShareSource || transitioningPage){
+            [self showMediaNotice:OCT(@"暂时无法分享小程序",@"Cannot share this mini app right now")];return;
+        }
         cJSON *root=cJSON_CreateObject(),*mini=cJSON_AddObjectToObject(root,"miniapp");
         cJSON_AddStringToObject(mini,"app_id",[key UTF8String]);
         cJSON_AddStringToObject(mini,"title",[(field(result,@"name") ?: key) UTF8String]);
         char *raw=cJSON_PrintUnformatted(root);cJSON_Delete(root);if(!raw)return;
         NSString *body=[NSString stringWithUTF8String:raw];free(raw);
         [profileShareCard release];profileShareCard=[pair(@"body",body) retain];
-        detailPage.navigationItem.leftBarButtonItem=nil;detailPage.pageAction=nil;
+        miniShareSource=source;
         [self showDestinations:@"miniDestination"];
-        detailPage.title=OCT(@"分享小程序",@"Share mini app");
-        [detailNavigation pushViewController:detailPage animated:ocMotion];return;
+        return;
     }
     if([method isEqual:@"friends.requests"]) {
         unlink([[self friendNoticePath] fileSystemRepresentation]);[[tabs.items objectAtIndex:1] setBadgeValue:nil];[self syncApplicationBadge];return;
@@ -6059,7 +6350,8 @@ static NSString *localEmojiName(NSData *data,long long account) {
         if(detailUser && number(detailUser)==uid) [self renderDetail];
         if(!chat && section==3) { [rows removeAllObjects]; [self refreshMyRows]; }
     } else if([method isEqual:@"me.scratch.play"]) {
-        [self saveCoinBalance:[result objectForKey:@"coin_balance"]];
+        [self saveCoinBalance:[result objectForKey:@"coin_balance"] ?:
+            [result objectForKey:@"coins"] ?: [result objectForKey:@"balance"]];
         if(plainValue([result objectForKey:@"total_reward"])) {
             NSMutableDictionary *profile=[NSMutableDictionary dictionaryWithDictionary:meProfile ?: [NSDictionary dictionary]];
             [profile setObject:[NSDictionary dictionaryWithObjectsAndKeys:[result objectForKey:@"total_reward"],@"total_reward",[NSNumber numberWithDouble:[[NSDate date] timeIntervalSince1970]],@"time",nil] forKey:@"lastScratch"];
@@ -6118,7 +6410,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
 }
 - (BOOL)allowMasterSelection {
 #if OC_MODERN_SDK
-    if(padRotating)return NO;
+    if(padRotating || transitioningPage)return NO;
 #endif
     if(!detailNavigation)return YES;
     if(!detailOverlay || !OCSplitPad(tabletLayout,screen.bounds.size.width,screen.bounds.size.height) ||
@@ -6157,7 +6449,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
     table.hidden=NO;
     composer.hidden=!chat;
     if(chat) { if(!micInitialized)[self setupMic];else [self updateSendGlyph]; }
-    if(!chatBackItem) chatBackItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(back)];
+    if(!chatBackItem) chatBackItem=[ocCloseButton(self,@selector(back)) retain];
     chatBackItem.enabled=!busy || passiveRequest;
     nav.leftBarButtonItem=(chat || searching)?chatBackItem:nil;
     if(!chat && section==1) {
@@ -6189,9 +6481,9 @@ static NSString *localEmojiName(NSData *data,long long account) {
     [pendingChoice release];pendingChoice=nil;
     [removedIDs release];removedIDs=nil;
     [self endMessagePress];chatTapConsumed=NO;chatTouchIdentity=nil;chatTouchList=nil;
-    [self stopVoicePlayback];[self abortVoice];text.placeholder=OCT(@"输入消息",@"Message");
+    [self stopVoicePlayback];[self abortVoice];[self setComposerPlaceholder:OCT(@"输入消息",@"Message")];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(settleOpeningAtLatest) object:nil];
-    openingTail=chat!=nil;
+    openingReadPending=openingTail=chat!=nil;openingFillAttempted=fillingOpening=NO;
     liveTop=chat?number([activeDialog objectForKey:@"top_seq"]):-1;
     if(![activeDialog objectForKey:@"top_seq"]) liveTop=-1;
     historyAnchor=0;historyRetryAt=0;historyFailures=0; [liveBatch removeAllObjects];
@@ -6204,7 +6496,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
     readViewportDirty=YES;
     loadingOlder=NO; quoteContext=NO; quoteHighlightSeq=0; quoteHighlightGeneration++; expandedHistory=NO; needsLatestCoverage=NO; catchUp=NO; latestControlVisible=NO; followLatest=YES; table.tableFooterView=nil; historyGeneration++; readingHistory=NO; historyLoaded=NO;
     [self prepareTable];
-    [text resignFirstResponder];
+    [self composerResign];
     editingMessage=NO;
     [queryField resignFirstResponder];
     table.tableHeaderView=nil;
@@ -6243,7 +6535,6 @@ static NSString *localEmojiName(NSData *data,long long account) {
             [measureBackup removeObjectForKey:victim];
         }
     }
-    [self loadRowGeometryForChat:number(chat)];
     if([memberNames count])[self invalidateSenderPresentation];
     [memberNames removeAllObjects];
     [forwardPreviewCache removeAllObjects];
@@ -6272,7 +6563,11 @@ static NSString *localEmojiName(NSData *data,long long account) {
 }
 - (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item {
 #if OC_MODERN_SDK
-    if([self splitPad] && token && login.hidden && !restoringStartup && !leavingChat && !transitioningPage){
+    if([self splitPad] && (padRotating || transitioningPage || leavingChat)){
+        tabBar.selectedItem=[tabBar.items objectAtIndex:(chat && padList)?padSection:section];
+        return;
+    }
+    if([self splitPad] && token && login.hidden && !restoringStartup){
         if(chat && padList){
             if(item.tag==padSection)[padList setContentOffset:CGPointZero animated:ocMotion];
             else [self showPadTab:item.tag];
@@ -6323,7 +6618,6 @@ static NSString *localEmojiName(NSData *data,long long account) {
 - (void)restoreChatOriginMoments:(NSDictionary *)route {
     if(detailNavigation || !token) return;
     [self presentDetailAnimated:NO];
-    overlayEntering=NO;
     NSDictionary *savedPositions=[route objectForKey:@"positions"];
     if([savedPositions isKindOfClass:[NSDictionary class]]) {
         [detailPositions release];
@@ -6362,10 +6656,10 @@ static NSString *localEmojiName(NSData *data,long long account) {
 }
 - (void)back {
     if(detailNavigation) { [self closeDetail]; return; }
-    if(chat && (editingMessage || text.editing)) { [self dismissComposerKeyboard]; return; }
+    if(chat && (editingMessage || [self composerEditing])) { [self dismissComposerKeyboard]; return; }
     if(busy && (!passiveRequest || !chat)) return;
-    [text resignFirstResponder];
-    text.text=@"";
+    [self composerResign];
+    [self setComposerText:@""];
     [queryField resignFirstResponder];
     if(searching || addMode) {
         addMode=NO; queryField.placeholder=OCT(@"搜索联系人",@"Find a contact");
@@ -6382,8 +6676,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
         [table setContentOffset:table.contentOffset animated:NO];
         leavingChat=YES;
         [self observeVisibleRead];
-        if(chatReturnMoments && !tabletLayout) [self beginLayerTransition:window entering:NO];
-        else [self beginConversationTransition:NO];
+        [self beginConversationTransition:NO];
         [chat release]; chat=nil;
         [activeDialog release]; activeDialog=nil;
         NSDictionary *parent=[chatReturnMoments objectForKey:@"parentDialog"];
@@ -6429,18 +6722,27 @@ static NSString *localEmojiName(NSData *data,long long account) {
 #endif
         return;
     } else {
-        if(token && !sessionUnsaved && !suspendingAccount) {
+        BOOL cleanupFailed=NO;
+        if(token && !suspendingAccount) {
             OSStatus rc=SecItemDelete((CFDictionaryRef)sessionQuery());
             if(rc!=errSecSuccess && rc!=errSecItemNotFound) {
-                [self setStatus:OCT(@"无法清除钥匙串，请重试",@"Cannot clear keychain. Retry.")];
-                return;
+                sessionStatus(@"primary-delete",rc);
+                if(!expiringSession){
+                    [self setStatus:OCT(@"无法清除钥匙串，请重试",@"Cannot clear keychain. Retry.")];
+                    return;
+                }
+                cleanupFailed=YES;
             }
         }
         if(uid && !suspendingAccount) {
             NSNumber *account=[NSNumber numberWithLongLong:uid];
-            SecItemDelete((CFDictionaryRef)accountSessionQuery(account));
+            OSStatus slot=SecItemDelete((CFDictionaryRef)accountSessionQuery(account));
+            if(slot!=errSecSuccess && slot!=errSecItemNotFound){
+                cleanupFailed=YES;sessionStatus(@"slot-delete",slot);
+            }
             NSMutableArray *list=[NSMutableArray arrayWithArray:[NSArray arrayWithContentsOfFile:[self accountListPath]] ?: [NSArray array]];
-            [list removeObject:account]; saveCache(list,[self accountListPath]);
+            [list removeObject:account];
+            if(!saveCache(list,[self accountListPath]))cleanupFailed=YES;
         }
         sessionReadDeferred=sessionUnsaved=NO;
         [self persistPendingProfiles];
@@ -6453,7 +6755,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
         [bitmapFailures removeAllObjects]; [pictureCache removeAllObjects]; [measureCache removeAllObjects]; [measureBackup removeAllObjects];
         ocClearTextMeasures();
         [self discardRowGeometryForCurrentAccount];
-        inboxOpen=inboxReadPending=inboxReadInFlight=NO;inboxReadFloor=0;++inboxGeneration;noticeDue=0;chatUnread=noticeUnread=0;badgeKnown=NO;[self discardFeed];[self stopPresence]; [token release]; token=nil;
+        inboxOpen=inboxReadPending=inboxReadInFlight=NO;inboxReadFloor=0;++inboxGeneration;noticeDue=0;chatUnread=noticeUnread=0;badgeKnown=NO;feedDue=0;feedFailures=0;[self discardFeed];[self stopPresence]; [token release]; token=nil;
         [profiles removeAllObjects]; [known removeAllObjects]; profilesPending=NO;
         [chatReturnMoments release]; chatReturnMoments=nil;
         [syncMeta removeAllObjects];
@@ -6470,6 +6772,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
         [[tabs.items objectAtIndex:0] setBadgeValue:nil];
         chatUnread=noticeUnread=0;badgeKnown=NO;[self syncApplicationBadge];
         [self reloadTable];
+        [self flushRetiredPending];[retiredPending release];retiredPending=nil;
         uid=0;[pendingFIFO removeAllObjects];[outbox release];outbox=nil;[self loadPalette];
         nav.title=OCT(@"旧聊",@"OldChat");
         nav.leftBarButtonItem=nil;
@@ -6481,7 +6784,8 @@ static NSString *localEmojiName(NSData *data,long long account) {
         if(tabletLayout)[self layoutPadColumns];
 #endif
         tabs.hidden=YES;
-        [self setStatus:OCT(@"已退出",@"Signed out")];
+        [self setStatus:expiringSession?OCT(@"登录已过期，请重新登录",@"Session expired. Sign in again."):OCT(@"已退出",@"Signed out")];
+        if(cleanupFailed)[self notify:OCT(@"账号清理未完成",@"Account cleanup incomplete") message:OCT(@"请在设备解锁后核对多账号管理。",@"Check saved accounts after unlocking the device.")];
     }
 }
 - (NSString *)historyDBPath { return [cacheRoot stringByAppendingPathComponent:[NSString stringWithFormat:@"history-%lld.sqlite",uid]]; }
@@ -6563,9 +6867,9 @@ static NSString *localEmojiName(NSData *data,long long account) {
     [pool drain];
 }
 - (void)historyRead:(NSArray *)event {
-    if(number([event objectAtIndex:0])!=historyGeneration || !chat) return;
-    if([event count]>6 && number([event objectAtIndex:6])!=historyReadEpoch)return;
-    if(transitioningPage || table.dragging || table.decelerating) { [self performSelector:@selector(historyRead:) withObject:event afterDelay:.045]; return; }
+    if(!chat || [event count]<7 || !OCHistoryReadMatches(historyGeneration,historyReadEpoch,
+        number([event objectAtIndex:0]),number([event objectAtIndex:6])))return;
+    if(transitioningPage || (table.window && !detailNavigation && !mediaNavigation && (table.tracking || table.dragging || [self tableInteractionPending]))) { [self performSelector:@selector(historyRead:) withObject:event afterDelay:.045]; return; }
     readingHistory=NO; historyLoaded=YES;
     if(!removedIDs)removedIDs=[[NSMutableSet alloc] init];
     [removedIDs unionSet:[event objectAtIndex:5]];
@@ -6585,7 +6889,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
         NSArray *opening=OCMergeOpeningRows(saved,[self maskDeletedRows:rows],&needsLatest);
         stampReady=0;
         [rows setArray:opening];
-        table.tableHeaderView=atBeginning?nil:older;
+        table.tableHeaderView=atBeginning || number([[opening objectAtIndex:0] objectForKey:@"seq"])<=1?nil:older;
         [self reloadTable];
         if(followLatest)[self scrollToLatest];
         double elapsed=1000*([NSDate timeIntervalSinceReferenceDate]-paintStart);
@@ -6616,9 +6920,6 @@ static NSString *localEmojiName(NSData *data,long long account) {
         if(!key)continue;
         NSString *stringKey=[key stringValue];
         [measureCache removeObjectForKey:key];[measureCache removeObjectForKey:stringKey];
-        if(rowGeometry && [rowGeometry objectForKey:stringKey]){
-            [rowGeometry removeObjectForKey:stringKey];rowGeometryDirty=YES;[self scheduleRowGeometryFlush];
-        }
         [noticeCache removeObjectForKey:key];[noticeCache removeObjectForKey:stringKey];
         [forwardPreviewCache removeObjectForKey:key];[forwardPreviewCache removeObjectForKey:stringKey];
         [cardCache removeObjectForKey:key];[cardCache removeObjectForKey:stringKey];
@@ -6658,7 +6959,9 @@ static NSString *localEmojiName(NSData *data,long long account) {
         else high=middle;
     }
     if(low<stampReady)stampReady=0;
-    if(low<[rows count] && number([[rows objectAtIndex:low] objectForKey:@"seq"])==seq) [rows replaceObjectAtIndex:low withObject:message];
+    if(low<[rows count] && number([[rows objectAtIndex:low] objectForKey:@"seq"])==seq){
+        if(!OCKeepStoredMessage([rows objectAtIndex:low],message))[rows replaceObjectAtIndex:low withObject:message];
+    }
     else [rows insertObject:message atIndex:low];
 }
 - (CGRect)latestRowFrame {
@@ -6834,7 +7137,10 @@ static NSString *localEmojiName(NSData *data,long long account) {
     HistoryStore *store=[[HistoryStore alloc] initWithPath:[args objectAtIndex:0] error:&error];
     long long anchor=number([args objectAtIndex:2]), cid=number([args objectAtIndex:1]);
     NSDictionary *page=[store confirmedMessagesBefore:anchor chat:cid limit:devicePolicy.read.historyPage error:&error];
-    if(!page && !error) page=[store confirmedPageBefore:anchor chat:cid error:&error];
+    if(!page && !error){
+        page=[store confirmedPageBefore:anchor chat:cid error:&error];
+        if(number([page objectForKey:@"has_more"]) && !OCBeforeTouchesAnchor([page objectForKey:@"messages"],anchor))page=nil;
+    }
     if(page && [[page objectForKey:@"messages"] count]==0 && [[page objectForKey:@"has_more"] boolValue]) page=nil;
     if(!page && (!store || (!error && [[args objectAtIndex:4] boolValue]))){
         NSArray *cached=store?[store messagesBefore:anchor chat:cid limit:devicePolicy.read.historyPage error:&error]:
@@ -6846,22 +7152,39 @@ static NSString *localEmojiName(NSData *data,long long account) {
     }
     [store release];
     id result=error ?: (page ?: (id)[NSNull null]);
-    NSArray *delivery=[NSArray arrayWithObjects:[args objectAtIndex:3],[args objectAtIndex:2],result,nil];
+    NSArray *delivery=[NSArray arrayWithObjects:[args objectAtIndex:3],[args objectAtIndex:2],result,[args objectAtIndex:5],nil];
     [self performSelectorOnMainThread:@selector(olderPageReady:) withObject:delivery waitUntilDone:YES];
     [pool drain];
 }
+- (BOOL)fillOpeningIfNeeded {
+    if(!chat || !historyLoaded || readingHistory || busy || activeRequest || loadingOlder || catchUp ||
+       detailNavigation || mediaNavigation || quoteContext || leavingChat || !followLatest || selectedMessages ||
+       networkUnavailable || expandedHistory || openingFillAttempted || table.tableHeaderView!=older || ![rows count] ||
+       [NSDate timeIntervalSinceReferenceDate]<historyRetryAt || [self tableInteractionPending])return NO;
+    long long first=number([[rows objectAtIndex:0] objectForKey:@"seq"]);
+    NSUInteger count=OCOpeningFillLimit([rows count],first,RecentChatCount,YES,openingFillAttempted);
+    if(!count)return NO;
+    openingFillAttempted=fillingOpening=loadingOlder=YES;
+    startingAutomaticRequest=YES;
+    [self request:@"messages.getHistory" params:[NSDictionary dictionaryWithObjectsAndKeys:
+        chat,@"chat_id",@"before",@"dir",[NSNumber numberWithLongLong:first],@"anchor_seq",
+        [NSNumber numberWithUnsignedInteger:count],@"limit",known,@"known",nil]];
+    startingAutomaticRequest=NO;
+    return YES;
+}
 - (void)loadOlder {
-    if((busy && !passiveRequest) || readingHistory || !chat || ![rows count] || table.tableHeaderView!=older) return;
+    if((busy && !passiveRequest) || readingHistory || loadingOlder || !chat || ![rows count] || table.tableHeaderView!=older) return;
+    openingFillAttempted=YES;
     openingTail=NO;followLatest=NO;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(settleOpeningAtLatest) object:nil];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(scrollToLatest) object:nil];
     readingHistory=YES;
-    NSArray *args=[NSArray arrayWithObjects:[self historyDBPath],chat,[[rows objectAtIndex:0] objectForKey:@"seq"],[NSNumber numberWithUnsignedInteger:historyGeneration],[NSNumber numberWithBool:networkUnavailable],nil];
-    if([args count]!=5) { readingHistory=NO; return; }
+    NSArray *args=[NSArray arrayWithObjects:[self historyDBPath],chat,[[rows objectAtIndex:0] objectForKey:@"seq"],[NSNumber numberWithUnsignedInteger:historyGeneration],[NSNumber numberWithBool:networkUnavailable],[NSNumber numberWithUnsignedInteger:historyReadEpoch],nil];
+    if([args count]!=6) { readingHistory=NO; return; }
     [NSThread detachNewThreadSelector:@selector(olderPageWork:) toTarget:self withObject:args];
 }
 - (void)olderPageReady:(NSArray *)delivery {
-    if(number([delivery objectAtIndex:0])!=historyGeneration || !chat) return;
+    if(!chat || [delivery count]!=4 || !OCHistoryReadMatches(historyGeneration,historyReadEpoch,number([delivery objectAtIndex:0]),number([delivery objectAtIndex:3])))return;
     if(busy || [self tableInteractionPending]) {
         [self performSelector:@selector(olderPageReady:) withObject:delivery afterDelay:.2];
         return;
@@ -6886,6 +7209,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
         }else if(earlierTime>0 && olderTime>0 && olderTime>earlierTime && !networkUnavailable) {
             // Local cached page does not line up in time with the current window.
             // Backfill the older range from the server instead of stitching a bad gap.
+            if([NSDate timeIntervalSinceReferenceDate]<historyRetryAt){[self setStatus:OCT(@"请稍后重试",@"Try again shortly")];return;}
             loadingOlder=YES;
             [self request:@"messages.getHistory" params:[NSDictionary dictionaryWithObjectsAndKeys:chat,@"chat_id",@"before",@"dir",[[rows objectAtIndex:0] objectForKey:@"seq"] ?: [NSNumber numberWithInt:0],@"anchor_seq",[NSNumber numberWithInt:devicePolicy.read.historyPage],@"limit",known,@"known",nil]];
             return;
@@ -6901,6 +7225,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
         [self reloadTable];
         table.contentOffset=CGPointMake(0,MAX(0,offset+[table rectForRowAtIndexPath:[NSIndexPath indexPathForRow:[items count] inSection:0]].origin.y)); [UIView setAnimationsEnabled:animated]; [self updateLatestControl]; return;
     }
+    if([NSDate timeIntervalSinceReferenceDate]<historyRetryAt){[self setStatus:OCT(@"请稍后重试",@"Try again shortly")];return;}
     loadingOlder=YES;
     [self request:@"messages.getHistory" params:[NSDictionary dictionaryWithObjectsAndKeys:chat,@"chat_id",@"before",@"dir",[[rows objectAtIndex:0] objectForKey:@"seq"] ?: [NSNumber numberWithInt:0],@"anchor_seq",[NSNumber numberWithInt:devicePolicy.read.historyPage],@"limit",known,@"known",nil]];
 }
@@ -6966,7 +7291,8 @@ static NSString *localEmojiName(NSData *data,long long account) {
 }
 - (void)refresh {
     if(restoringStartup || !login.hidden || previewPanel || detailNavigation || leavingChat) return;
-    if(chat && ![rows count] && !readingHistory && !historyLoaded) {
+    if(chat && !readingHistory && !historyLoaded && !quoteContext) {
+        openingReadPending=NO;
         readingHistory=YES;
         [NSThread detachNewThreadSelector:@selector(readHistoryWork:) toTarget:self withObject:[NSArray arrayWithObjects:[self pageCache],[NSNumber numberWithUnsignedInteger:historyGeneration],[self historyDBPath],chat,[NSNumber numberWithUnsignedInteger:historyReadEpoch],nil]];
         return;
@@ -7016,7 +7342,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
 
     }
 - (void)updateSendGlyph {
-    BOOL empty=![text.text length];
+    BOOL empty=![[self composerText] length];
     [nativeSend setImage:empty && hasMic?voiceGlyph():chatSendGlyph() forState:UIControlStateNormal];
     nativeSend.enabled=voiceHeld || (empty?(!busy && hasMic):(!busy || [pendingFIFO count] || passiveRequest));
 }
@@ -7036,17 +7362,17 @@ static NSString *localEmojiName(NSData *data,long long account) {
     }
     [self refreshMic];
 }
-- (void)clearVoiceHint { if(!voiceHeld)text.placeholder=OCT(@"输入消息",@"Message"); }
+- (void)clearVoiceHint { if(!voiceHeld)[self setComposerPlaceholder:OCT(@"输入消息",@"Message")]; }
 - (void)voiceHint:(NSString *)hint {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(clearVoiceHint) object:nil];
-    text.placeholder=hint;
+    [self setComposerPlaceholder:hint];
     [self performSelector:@selector(clearVoiceHint) withObject:nil afterDelay:1.4];
 }
 - (void)finishVoiceControls {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(beginVoice) object:nil];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(voiceClock) object:nil];
     voiceHeld=voiceCancelArmed=NO;
-    text.userInteractionEnabled=YES;attachButton.enabled=YES;[self clearVoiceHint];[self updateSendGlyph];
+    [self setComposerInteractionEnabled:YES];attachButton.enabled=YES;[self clearVoiceHint];[self updateSendGlyph];
 }
 - (void)abortVoice {
     if(!voiceHeld)return;
@@ -7059,8 +7385,8 @@ static NSString *localEmojiName(NSData *data,long long account) {
     return [self queueChatItem:[NSDictionary dictionaryWithObjectsAndKeys:chat,@"chat_id",data,@"voiceData",duration,@"duration_ms",@"voice.wav",@"filename",@"audio/wav",@"mime",[NSNumber numberWithInt:3],@"type",pendingID(),@"random_id",nil]];
 }
 - (void)voicePrompt {
-    text.placeholder=voiceCancelArmed?OCT(@"松开取消 · 下滑继续",@"Release to cancel · Slide back"):
-        [NSString stringWithFormat:OCT(@"录音 %d″ · 上滑取消",@"%d″ · Slide up to cancel"),voiceSeconds];
+    [self setComposerPlaceholder:voiceCancelArmed?(voiceSeconds>=60?OCT(@"已暂停 · 下滑继续",@"Paused · Slide back"):OCT(@"松开取消 · 下滑继续",@"Release to cancel · Slide back")):
+        [NSString stringWithFormat:OCT(@"录音 %d″ · 上滑取消",@"%d″ · Slide up to cancel"),voiceSeconds]];
 }
 - (void)voiceClock {
     if(!voiceHeld || !recording.queue)return;
@@ -7079,18 +7405,18 @@ static NSString *localEmojiName(NSData *data,long long account) {
 - (void)beginVoice {
     if(!voiceHeld)return;
     [self stopVoicePlayback];
-    if(!active || !chat || [text.text length] || !voiceStart(&recording)) {
+    if(!active || !chat || [[self composerText] length] || !voiceStart(&recording)) {
         [self abortVoice];[self voiceTrace];[self voiceHint:OCT(@"无法录音，请检查麦克风",@"Check microphone")];return;
     }
     [self voiceClock];
 }
 - (void)voiceDown:(UIButton *)button event:(UIEvent *)event {
-    if(!chat || busy || !hasMic || [text.text length] || voiceHeld)return;
+    if(!chat || busy || !hasMic || [[self composerText] length] || voiceHeld)return;
     UITouch *touch=[[event touchesForView:button] anyObject];if(!touch)return;
     voiceY=[touch locationInView:screen].y;
     voiceHeld=YES;voiceSeconds=0;voiceCancelArmed=voiceSentPart=NO;
-    text.userInteractionEnabled=NO;attachButton.enabled=NO;
-    text.placeholder=OCT(@"按住录音",@"Hold to record");
+    [self setComposerInteractionEnabled:NO];attachButton.enabled=NO;
+    [self setComposerPlaceholder:OCT(@"按住录音",@"Hold to record")];
     [self performSelector:@selector(beginVoice) withObject:nil afterDelay:.24 inModes:[NSArray arrayWithObject:NSRunLoopCommonModes]];
 }
 - (void)voiceDrag:(UIButton *)button event:(UIEvent *)event {
@@ -7113,10 +7439,10 @@ static NSString *localEmojiName(NSData *data,long long account) {
     else if(!full && !voiceSentPart)[self voiceHint:OCT(@"录音太短，请按住至少一秒",@"Hold for at least one second")];
 }
 - (void)sendText {
-    if((busy && ![pendingFIFO count] && !passiveRequest) || voiceHeld || !chat || ![text.text length]) return;
-    if([text.text length]>500) { [self setStatus:OCT(@"最多输入 500 个字符",@"Limit 500 characters")]; [text resignFirstResponder]; return; }
-    NSString *body=text.text;
-    NSMutableDictionary *params=[NSMutableDictionary dictionaryWithObjectsAndKeys:chat,@"chat_id",[NSNumber numberWithInt:1],@"type",body,@"body",[NSNumber numberWithUnsignedInt:1+arc4random()%2147483647],@"random_id",nil];
+    if((busy && ![pendingFIFO count] && !passiveRequest) || voiceHeld || !chat || ![[self composerText] length]) return;
+    if([[self composerText] length]>500) { [self setStatus:OCT(@"最多输入 500 个字符",@"Limit 500 characters")]; [self composerResign]; return; }
+    NSString *body=[self composerText];
+    NSMutableDictionary *params=[NSMutableDictionary dictionaryWithObjectsAndKeys:chat,@"chat_id",[NSNumber numberWithInt:1],@"type",body,@"body",pendingID(),@"random_id",nil];
     if(replySequence) {
         [params setObject:body forKey:@"local_draft"];
         cJSON *json=cJSON_CreateObject();
@@ -7135,8 +7461,45 @@ static NSString *localEmojiName(NSData *data,long long account) {
         cJSON_Delete(json);
     } else [params setObject:body forKey:@"text"];
     if([self queueChatItem:params]){
-        text.text=@"";[self updateSendGlyph];if(replySequence)[self clearComposerReply];
+        [self setComposerText:@""];if(replySequence)[self clearComposerReply];
     }
+}
+- (void)revocationFailed:(NSNumber *)generation {
+    if(!token && !previousAccountToken && pollEpoch==[generation unsignedIntegerValue])
+        [self setStatus:OCT(@"仅已在本机退出",@"Signed out locally only")];
+}
+- (void)revokeTicket:(NSArray *)job {
+    NSAutoreleasePool *pool=[[NSAutoreleasePool alloc] init];
+    BOOL confirmed=NO;
+    @try{
+        Wire *channel=[[[Wire alloc] init] autorelease];
+        NSDictionary *reply=[channel call:@"auth.logout" params:[NSDictionary dictionary] token:[job objectAtIndex:0]];
+        confirmed=number([reply objectForKey:@"ok"])!=0;
+    }@catch(NSException *e){confirmed=[[e reason] isEqual:@"UNAUTHORIZED"];}
+    if(!confirmed)[self performSelectorOnMainThread:@selector(revocationFailed:) withObject:[job objectAtIndex:1] waitUntilDone:NO];
+    [pool drain];
+}
+- (void)expireCurrentSession {
+    if(!token || expiringSession)return;
+    expiringSession=YES;
+    addMode=NO;loadingOlder=NO;
+    [self composerResign];
+    if(voiceHeld)[self abortVoice];
+    [chatReturnMoments release]; chatReturnMoments=nil;
+    if(chat) {
+        if(selectedMessages)[self endMessageSelection];
+        [removedIDs release];removedIDs=nil;
+        [pendingChoice release];pendingChoice=nil;
+        [chat release]; chat=nil; composer.hidden=YES;
+#if OC_TARGET == 200
+        [self endMessagePress];
+        [self installMainTable];
+#endif
+    }
+    searching=NO;
+    if(detailNavigation) [self dismissDetailAnimated:NO];
+    [self back];
+    expiringSession=NO;
 }
 - (void)done:(NSArray *)event {
     if([event count]!=7 || !activeRequest || number([event objectAtIndex:6])!=activeRequest)return;
@@ -7156,6 +7519,9 @@ static NSString *localEmojiName(NSData *data,long long account) {
     if(pendingPeer && wasPassive)[self performSelector:@selector(openPendingPeer) withObject:nil afterDelay:0];
     NSString *method=[event objectAtIndex:0];
     id r=[event objectAtIndex:1];
+    if(token && ([r isEqual:@"UNAUTHORIZED"] || [r isEqual:OCT(@"服务器返回 401",@"Server returned 401")])){
+        [self expireCurrentSession];return;
+    }
     if(ocOffline(r)) [self networkChanged:YES];
     else if([r isKindOfClass:[NSDictionary class]] && ![method isEqual:@"local.deleteMessages"]) [self networkChanged:NO];
     if([pendingFIFO count])[self performSelector:@selector(drainPending) withObject:nil afterDelay:.02];
@@ -7163,7 +7529,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
         NSDictionary *entry=[event objectAtIndex:2];
         BOOL ok=outboxAck(r,entry);
         if(outboxOwner==uid){
-            if(ok)[self forgetPending:entry];else [pendingFIFO removeObject:entry];
+            if(ok)[self acknowledgePending:entry];else [pendingFIFO removeObject:entry];
             if(ocOffline(r))[pendingFIFO removeAllObjects];
         }
         BOOL current=[chat isEqual:[entry objectForKey:@"chat_id"]];
@@ -7198,7 +7564,10 @@ static NSString *localEmojiName(NSData *data,long long account) {
     }
     if([method isEqual:@"moments.feed"] || [method isEqual:@"moments.user"]){
         if(ocOffline(r) || ([r isKindOfClass:[NSString class]] && ([r hasPrefix:@"RATE_LIMIT"] || [r hasPrefix:@"FLOOD_WAIT"]))){
-            feedDue=[NSDate timeIntervalSinceReferenceDate]+ocRetrySeconds(++feedFailures,0);
+            int minimum=[r hasPrefix:@"FLOOD_WAIT_"]?(int)MIN(86400,number([r substringFromIndex:11])):0;
+            feedFailures++;
+            NSTimeInterval retry=[NSDate timeIntervalSinceReferenceDate]+ocRetrySeconds(feedFailures,minimum);
+            feedDue=MAX(feedDue,retry);
         }else if(record(r))feedFailures=0;
     }
     if(feedToTop && ([method isEqual:@"moments.feed"] || [method isEqual:@"moments.user"]) && number([[event objectAtIndex:2] objectForKey:@"before_id"])==0){
@@ -7243,10 +7612,10 @@ static NSString *localEmojiName(NSData *data,long long account) {
             scratchLeft=0;if([detailPage.title isEqual:OCT(@"旧币",@"Coins")])[self renderWallet];return;
         }
         if([method hasPrefix:@"me.scratch."]) { scratchLeft=-2; if([detailPage.title isEqual:OCT(@"旧币",@"Coins")]) [self renderWallet]; }
-        if([method isEqual:@"messages.getHistory"] && !loadingOlder && !quoteContext) {
+        if([method isEqual:@"messages.getHistory"] && ([r hasPrefix:@"FLOOD_WAIT_"] || ocOffline(r) || [r isEqual:@"RATE_LIMITED"] || [r isEqual:@"CACHE_REUSE_REQUIRED"] || (!loadingOlder && !quoteContext))) {
             int minimum=[r hasPrefix:@"FLOOD_WAIT_"]?(int)number([r substringFromIndex:11]):0;
             historyRetryAt=[NSDate timeIntervalSinceReferenceDate]+ocRetrySeconds(++historyFailures,minimum);
-            catchUp=YES;
+            if(!loadingOlder && !quoteContext)catchUp=YES;
         }
         if([r isEqual:@"NETWORK_UNAVAILABLE"]) r=OCT(@"无网络连接",@"No connection");
         if([method hasPrefix:@"titles."]) {
@@ -7257,26 +7626,8 @@ static NSString *localEmojiName(NSData *data,long long account) {
         if(viewingMomentImage && [method isEqual:@"media.getUrls"]) { [self useMomentThumb:r]; return; }
         if([method isEqual:@"media.getUrls"] && [self useChatThumb])return;
         if(contactResult) { [self notify:OCT(@"操作失败",@"Action failed") message:r]; return; }
-        loadingOlder=NO;
-        if(!wasPassive) [text resignFirstResponder];
-        if(token && ([r isEqual:@"UNAUTHORIZED"] || [r isEqual:OCT(@"服务器返回 401",@"Server returned 401")])) {
-            [chatReturnMoments release]; chatReturnMoments=nil;
-            if(chat) {
-                if(selectedMessages)[self endMessageSelection];
-                [removedIDs release];removedIDs=nil;
-                [pendingChoice release];pendingChoice=nil;
-                [chat release]; chat=nil; composer.hidden=YES;
-#if OC_TARGET == 200
-                [self endMessagePress];
-                [self installMainTable];
-#endif
-            }
-            searching=NO;
-            if(detailNavigation) [self dismissDetailAnimated:NO];
-            [self back];
-            if(!token) [self setStatus:OCT(@"登录已过期，请重新登录",@"Session expired. Sign in again.")];
-            return;
-        }
+        loadingOlder=fillingOpening=NO;
+    if(!wasPassive) [self composerResign];
         if([method isEqual:@"titles.catalog"]) {
             titleLoadFailed=YES;
             if(showingTitleCatalog) [self renderTitleCatalog];
@@ -7377,7 +7728,9 @@ static NSString *localEmojiName(NSData *data,long long account) {
 #if OC_MODERN_SDK
 #endif
         NSDictionary *account=[r objectForKey:@"user"];
-        [self saveCoinBalance:[r objectForKey:@"coin_balance"] ?: [account objectForKey:@"coin_balance"] ?: [r objectForKey:@"coins"] ?: [account objectForKey:@"coins"]];
+        [self saveCoinBalance:[r objectForKey:@"coin_balance"] ?: [account objectForKey:@"coin_balance"] ?:
+            [r objectForKey:@"coins"] ?: [account objectForKey:@"coins"] ?:
+            [r objectForKey:@"balance"] ?: [account objectForKey:@"balance"]];
         saveCache(meProfile,[cacheRoot stringByAppendingPathComponent:[NSString stringWithFormat:@"me-%lld.plist",uid]]);
         if([detailPage.title isEqual:OCT(@"旧币",@"Coins")]) { if(!scratchPending){scratchLeft=-1;[self renderWallet];[self fetchScratchState];} }
         else if([detailPage.title isEqual:OCT(@"设置",@"Settings")]) [self renderSettings];
@@ -7397,7 +7750,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
     } else if([method isEqual:@"users.find"]) {
         searching=YES;
         nav.title=OCT(@"添加联系人",@"Add contact");
-        UIBarButtonItem *doneItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(back)]; nav.leftBarButtonItem=doneItem; [doneItem release];
+        nav.leftBarButtonItem=ocCloseButton(self,@selector(back));
         id list=[r objectForKey:@"users"] ?: [r objectForKey:@"items"];
         id one=[r objectForKey:@"user"] ?: [r objectForKey:@"profile"];
         if(![list isKindOfClass:[NSArray class]] || ![list count]) list=one?[NSArray arrayWithObject:one]:nil;
@@ -7425,7 +7778,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
     } else if([method isEqual:@"messages.send"] || [method isEqual:@"local.outbox"] || [method isEqual:@"redpacket.send"]) {
         if([method isEqual:@"local.outbox"]) [bitmapFailures removeAllObjects];
         NSDictionary *sent=[event objectAtIndex:2];
-        if(![method isEqual:@"local.outbox"] && [text.text isEqual:[sent objectForKey:@"local_draft"] ?: [sent objectForKey:@"body"]]) { text.text=@"";[self updateSendGlyph]; }
+    if(![method isEqual:@"local.outbox"] && [[self composerText] isEqual:[sent objectForKey:@"local_draft"] ?: [sent objectForKey:@"body"]]) { [self setComposerText:@""]; }
         NSDictionary *message=[r objectForKey:@"message"];
         if([message isKindOfClass:[NSDictionary class]]) {
             long long sentSeq=number([message objectForKey:@"seq"]);
@@ -7435,7 +7788,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
             recentGroupActivity=[NSDate timeIntervalSinceReferenceDate];
             [self mergeVisibleMessage:plistValue(message)];
             NSUInteger excess=OCTrimCount([rows count],devicePolicy.residentRows,devicePolicy.read.historyPage);
-            if(!expandedHistory && excess){stampReady=0;[rows removeObjectsInRange:NSMakeRange(0,excess)];}
+            if(!selectedMessages && !expandedHistory && excess){stampReady=0;[rows removeObjectsInRange:NSMakeRange(0,excess)];}
             [self reloadTable]; [self scrollToLatest];
         }
         readViewportDirty=YES;
@@ -7449,7 +7802,34 @@ static NSString *localEmojiName(NSData *data,long long account) {
 - (void)applyHistory:(NSDictionary *)r params:(NSDictionary *)params {
         id items=[r objectForKey:chat?@"messages":@"dialogs"] ?: [r objectForKey:@"items"];
         if(![items isKindOfClass:[NSArray class]]) { [self setStatus:OCT(@"没有可显示的数据",@"Nothing to display")]; return; }
-        id members=[r objectForKey:@"members"],users=[r objectForKey:@"users"];
+        if(chat && ![items count]){
+        OCPageMode mode=OCHistoryPageMode(r,[params objectForKey:@"dir"],number([params objectForKey:@"anchor_seq"]));
+        loadingOlder=fillingOpening=NO;
+        if(mode==OCPageEndOlder){
+            table.tableHeaderView=nil;
+            [self setStatus:pageTitle];
+            return;
+        }
+        if(mode==OCPageMissingTarget){
+            [self showMediaNotice:OCT(@"原消息不可用",@"Original unavailable")];
+            return;
+        }
+        // No sequence proof: never infer a delete, move the cursor or
+        // tear down the current viewport. A live send may already be here.
+        catchUp=OCEmptyNeedsRetry(mode,liveTop,historyAnchor,needsLatestCoverage);
+        if(catchUp){
+            historyFailures++;
+            historyRetryAt=[NSDate timeIntervalSinceReferenceDate]+ocRetrySeconds(historyFailures,0);
+            [self setStatus:OCT(@"消息待同步",@"Sync pending")];
+        }else if([rows count]){
+            [self setStatus:OCT(@"本地记录",@"Cached history")];
+        }else{
+            table.tableHeaderView=nil;
+            [self setStatus:pageTitle];
+        }
+        return;
+    }
+    id members=[r objectForKey:@"members"],users=[r objectForKey:@"users"];
         if(![members isKindOfClass:[NSArray class]])members=nil;
         if(![users isKindOfClass:[NSArray class]])users=nil;
         BOOL identityChanged=NO;
@@ -7498,8 +7878,22 @@ static NSString *localEmojiName(NSData *data,long long account) {
             NSArray *incoming=[self maskDeletedRows:orderedMessages(items)];
             long long incomingMax=number([[incoming lastObject] objectForKey:@"seq"]);
             if(!loadingOlder && !quoteContext && (latestPage || after || [[params objectForKey:@"dir"] isEqual:@"live"])) {
-                if(incomingMax>historyAnchor || liveTop<=historyAnchor) {
-                    historyAnchor=MAX(incomingMax,historyAnchor);
+                long long nextAnchor=incomingMax;
+                // An 'after' catch-up page can only certify the contiguous
+                // prefix after the current anchor. Advancing to its maximum
+                // would mark a server-side or filtered gap as covered forever.
+                if(after && !latestPage && historyAnchor>0 && [incoming count]){
+                    long long cursor=historyAnchor;
+                    for(NSDictionary *item in incoming){
+                        long long seq=number([item objectForKey:@"seq"]);
+                        if(seq<=cursor)continue;
+                        if(seq==cursor+1)cursor=seq;
+                        else break;
+                    }
+                    nextAnchor=cursor;
+                }
+                if(nextAnchor>historyAnchor || liveTop<=historyAnchor) {
+                    historyAnchor=MAX(nextAnchor,historyAnchor);
                     historyFailures=0; historyRetryAt=0;
                 } else {
                     historyRetryAt=[NSDate timeIntervalSinceReferenceDate]+ocRetrySeconds(++historyFailures,0);
@@ -7507,26 +7901,9 @@ static NSString *localEmojiName(NSData *data,long long account) {
                 readViewportDirty=YES;
             }
             if(latestPage) {
-                NSMutableDictionary *priorBySeq=[NSMutableDictionary dictionaryWithCapacity:[priorRows count]];
-                for(NSDictionary *prior in priorRows) {
-                    long long seq=number([prior objectForKey:@"seq"]);
-                    if(seq>0) [priorBySeq setObject:prior forKey:[NSNumber numberWithLongLong:seq]];
-                }
-                NSMutableArray *fresh=[NSMutableArray arrayWithCapacity:[incoming count]+[priorRows count]];
-                for(NSDictionary *item in incoming) {
-                    NSNumber *key=[NSNumber numberWithLongLong:number([item objectForKey:@"seq"])];
-                    NSDictionary *prior=[priorBySeq objectForKey:key];
-                    [fresh addObject:(prior && [prior isEqual:item])?prior:item];
-                }
-                // A message sent while this latest-page request was in flight can be newer
-                // than the server snapshot. Keep it visible and ask for one reconciling page.
-                for(NSDictionary *prior in priorRows) {
-                    long long seq=number([prior objectForKey:@"seq"]);
-                    if(seq<=incomingMax) continue;
-                    [fresh addObject:prior]; preservedNewer=YES;
-                }
-                if([fresh count]>RecentChatCount) [fresh removeObjectsInRange:NSMakeRange(0,[fresh count]-RecentChatCount)];
-                next=fresh;
+                next=OCLatestWindow(priorRows,incoming,RecentChatCount,
+                    number([r objectForKey:@"has_more_before"])!=0,&preservedNewer);
+                if([next count] && number([[next objectAtIndex:0] objectForKey:@"seq"])<=1)table.tableHeaderView=nil;
             } else if(![incoming count] || number([[incoming objectAtIndex:0] objectForKey:@"seq"])>number([[rows lastObject] objectForKey:@"seq"])){
                 [next addObjectsFromArray:incoming];orderedAppend=YES;
             } else {
@@ -7545,7 +7922,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
                     long long a=number([old objectForKey:@"seq"]), b=number([item objectForKey:@"seq"]);
                     if(a<b) { [merged addObject:old]; i++; }
                     else if(b<a) { [merged addObject:item]; j++; }
-                    else { [merged addObject:[old isEqual:item]?old:item]; i++; j++; }
+                    else { [merged addObject:(OCKeepStoredMessage(old,item) || [old isEqual:item])?old:item]; i++; j++; }
                 }
                 next=merged;
             }
@@ -7553,11 +7930,11 @@ static NSString *localEmojiName(NSData *data,long long account) {
             for(id item in items) if([next count]<60) [next addObject:item];
         }
         NSUInteger removed=0;
-        if(chat && !loadingOlder && !latestPage && !expandedHistory && followLatest) {
+        if(chat && !selectedMessages && !loadingOlder && !latestPage && !expandedHistory && followLatest) {
             removed=OCTrimCount([next count],devicePolicy.residentRows,devicePolicy.read.historyPage);
             if(removed)[next removeObjectsInRange:NSMakeRange(0,removed)];
         }
-        if(loadingOlder && [items count]) [self showOlderWindow];
+        if(loadingOlder && !fillingOpening && [items count]) [self showOlderWindow];
         if((orderedAppend ? (removed || [next count]!=[rows count]) : ![next isEqualToArray:rows])) {
             BOOL atBottom=openingTail || followLatest || ![rows count];
             long long visibleSeq=number([[rows count]?[rows objectAtIndex:0]:nil objectForKey:@"seq"]);
@@ -7617,7 +7994,7 @@ static NSString *localEmojiName(NSData *data,long long account) {
                 [rows setArray:normalized];
                 [self reloadTable];
             }
-            if(loadingOlder && visibleSeq) {
+            if(loadingOlder && visibleSeq && !(fillingOpening && followLatest)) {
                 if([r objectForKey:@"has_more_before"] && ![[r objectForKey:@"has_more_before"] boolValue]) table.tableHeaderView=nil;
                 [table layoutIfNeeded];
                 for(NSUInteger i=0;i<[rows count];i++) if(number([[rows objectAtIndex:i] objectForKey:@"seq"])==visibleSeq) {
@@ -7647,7 +8024,8 @@ static NSString *localEmojiName(NSData *data,long long account) {
         if(catchUp && !preservedNewer) [self performSelector:@selector(continueCatchUp) withObject:nil afterDelay:.05];
         [self updateLatestControl];
         if([[historyParams objectForKey:@"dir"] isEqual:@"before"] && [r objectForKey:@"has_more_before"] && ![[r objectForKey:@"has_more_before"] boolValue]) table.tableHeaderView=nil;
-        loadingOlder=NO;
+        if([rows count] && number([[rows objectAtIndex:0] objectForKey:@"seq"])==1)table.tableHeaderView=nil;
+        loadingOlder=fillingOpening=NO;
         [self setStatus:sessionUnsaved?[NSString stringWithFormat:OCT(@"钥匙串 %ld · 登录仅本次有效",@"Keychain %ld · Session only"),(long)saveCode]:([rows count]?OCT(@"已更新 · 右上角刷新",@"Updated · Tap Refresh"):OCT(@"暂无消息",@"No messages"))];
 }
 - (NSString *)avatarPath:(NSNumber *)mid {
@@ -7986,66 +8364,31 @@ static NSString *localEmojiName(NSData *data,long long account) {
     model->avatarMedia=avatar;
     model->presentationEpoch=presentationEpoch;
 }
+// Cleanup only for layouts persisted by 0.5.x before 0.5.4.
 static NSString *ocRowGeometryPath(NSString *root,long long owner,long long cid,BOOL english) {
     if(!root || owner<=0 || cid<=0)return nil;
     return [root stringByAppendingPathComponent:[NSString stringWithFormat:@"layout-v1-%lld-%lld-%@.plist",owner,cid,english?@"en":@"zh"]];
 }
-- (void)flushRowGeometry {
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(flushRowGeometry) object:nil];
-    rowGeometryFlushScheduled=NO;
-    if(!rowGeometryDirty || !rowGeometry || rowGeometryChat<=0 || rowGeometryOwner<=0)return;
-    NSString *path=ocRowGeometryPath(cacheRoot,rowGeometryOwner,rowGeometryChat,rowGeometryEnglish);
-    if(path && [rowGeometry writeToFile:path atomically:YES]){
-        chmod([path fileSystemRepresentation],0600);
-        rowGeometryDirty=NO;
-    }
-}
-- (void)scheduleRowGeometryFlush {
-    if(rowGeometryFlushScheduled)return;
-    rowGeometryFlushScheduled=YES;
-    [self performSelector:@selector(flushRowGeometry) withObject:nil afterDelay:1.2];
-}
-- (void)loadRowGeometryForChat:(long long)cid {
-    if(rowGeometry && rowGeometryChat==cid && rowGeometryOwner==uid && rowGeometryEnglish==OCEnglish)return;
-    [self flushRowGeometry];
-    [rowGeometry release];rowGeometry=nil;
-    rowGeometryChat=cid;rowGeometryOwner=uid;rowGeometryEnglish=OCEnglish;
-    rowGeometryDirty=NO;rowGeometryFlushScheduled=NO;
-    if(cid<=0 || uid<=0 || !cacheRoot)return;
-    NSDictionary *saved=[NSDictionary dictionaryWithContentsOfFile:ocRowGeometryPath(cacheRoot,uid,cid,OCEnglish)];
-    rowGeometry=[[NSMutableDictionary alloc] init];
-    if(![saved isKindOfClass:[NSDictionary class]])return;
-    for(id key in saved){
-        if([rowGeometry count]>=360)break;
-        id record=[saved objectForKey:key];
-        if(![key isKindOfClass:[NSString class]] || ![record isKindOfClass:[NSArray class]] || [record count]!=3)continue;
-        if(![[record objectAtIndex:0] isKindOfClass:[NSString class]] ||
-           ![[record objectAtIndex:1] isKindOfClass:[NSNumber class]] ||
-           ![[record objectAtIndex:2] isKindOfClass:[NSNumber class]])continue;
-        [rowGeometry setObject:record forKey:key];
-    }
-}
 - (void)discardRowGeometryForChat:(long long)cid {
     if(cid<=0)return;
-    if(rowGeometryChat==cid){[rowGeometry removeAllObjects];rowGeometryDirty=NO;}
     if(uid>0 && cacheRoot){
         NSString *zh=ocRowGeometryPath(cacheRoot,uid,cid,NO),*en=ocRowGeometryPath(cacheRoot,uid,cid,YES);
-        if(zh)[[NSFileManager defaultManager] removeItemAtPath:zh error:NULL];
-        if(en)[[NSFileManager defaultManager] removeItemAtPath:en error:NULL];
+        if(zh)unlink([zh fileSystemRepresentation]);
+        if(en)unlink([en fileSystemRepresentation]);
     }
     [self clearBubbleSnapshots];
 }
 - (void)discardRowGeometryForCurrentAccount {
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(flushRowGeometry) object:nil];
-    long long owner=rowGeometryOwner>0?rowGeometryOwner:uid;
-    if(owner>0 && cacheRoot){
-        NSString *prefix=[NSString stringWithFormat:@"layout-v1-%lld-",owner];
+    if(uid>0 && cacheRoot){
+        NSString *prefix=[NSString stringWithFormat:@"layout-v1-%lld-",uid];
         NSArray *files=[[NSFileManager defaultManager] contentsOfDirectoryAtPath:cacheRoot error:NULL];
-        for(NSString *name in files)
-            if([name hasPrefix:prefix])[[NSFileManager defaultManager] removeItemAtPath:[cacheRoot stringByAppendingPathComponent:name] error:NULL];
+        for(NSString *name in files){
+            if(![name hasPrefix:prefix])continue;
+            long long cid=[[name substringFromIndex:[prefix length]] longLongValue];
+            NSString *oldPath=ocRowGeometryPath(cacheRoot,uid,cid,[name hasSuffix:@"-en.plist"]);
+            if(oldPath && [[oldPath lastPathComponent] isEqualToString:name])unlink([oldPath fileSystemRepresentation]);
+        }
     }
-    [rowGeometry release];rowGeometry=nil;
-    rowGeometryChat=0;rowGeometryOwner=0;rowGeometryDirty=NO;rowGeometryFlushScheduled=NO;
     [self clearBubbleSnapshots];
 }
 - (OCMessageLayout *)layoutForMessage:(NSDictionary *)row {
@@ -8058,8 +8401,6 @@ static NSString *ocRowGeometryPath(NSString *root,long long owner,long long cid,
     }
     NSTimeInterval missStart=[NSDate timeIntervalSinceReferenceDate];
     ++layoutMisses;
-    if(rowGeometryChat!=number(chat) || rowGeometryOwner!=uid || rowGeometryEnglish!=OCEnglish)
-        [self loadRowGeometryForChat:number(chat)];
     OCMessageLayout *model=[[[OCMessageLayout alloc] init] autorelease];
     model->source=[row retain];model->lastUse=layoutHits+layoutMisses;
     model->quote=[messageQuote(row,number(chat)) retain];
@@ -8089,26 +8430,11 @@ static NSString *ocRowGeometryPath(NSString *root,long long owner,long long cid,
         static UIFont *font;
         if(!font)font=[[UIFont systemFontOfSize:16] retain];
         model->text=[readableEmoji(bodyText(row)) copy];
-        NSString *signature=ocTextMeasureKey(model->text,font,205);
-        NSArray *geometry=(key && rowGeometry)?[rowGeometry objectForKey:[key description]]:nil;
-        CGSize size=CGSizeZero;BOOL geometryHit=NO;
-        if(signature && [geometry isKindOfClass:[NSArray class]] && [geometry count]==3 &&
-           [[geometry objectAtIndex:0] isEqual:signature]){
-            CGFloat w=[[geometry objectAtIndex:1] floatValue],h=[[geometry objectAtIndex:2] floatValue];
-            if(w>=0 && w<=206 && h>=0 && h<=1000){size=CGSizeMake(w,h);geometryHit=YES;}
-        }
-        if(!geometryHit){
-            size=ocMeasuredTextSize(model->text,font,205);
-            if(signature && key && rowGeometry){
-                if([rowGeometry count]>=360){
-                    NSMutableArray *batch=[NSMutableArray arrayWithCapacity:40];
-                    for(id old in rowGeometry){[batch addObject:old];if([batch count]>=40)break;}
-                    for(id old in batch)[rowGeometry removeObjectForKey:old];
-                }
-                [rowGeometry setObject:[NSArray arrayWithObjects:signature,[NSNumber numberWithFloat:size.width],[NSNumber numberWithFloat:size.height],nil]
-                                forKey:[key description]];
-                rowGeometryDirty=YES;[self scheduleRowGeometryFlush];
-            }
+        // The bounded text-measure cache already persists the same key.
+        CGSize size=ocMeasuredTextSize(model->text,font,205);
+        if(devicePolicy.tier==0 && !model->quote && size.height<=379 && [model->text length]){
+            static NSUInteger nextSnapshotID;
+            model->snapshotSerial=++nextSnapshotID;
         }
         model->size=CGSizeMake(MIN(205,ceil(size.width)),size.height);
     }
@@ -8141,31 +8467,20 @@ static NSString *ocRowGeometryPath(NSString *root,long long owner,long long cid,
     for(UITableViewCell *cell in [table visibleCells]){
         UIView *container=[cell.contentView viewWithTag:101];
         UIView *bubble=[container viewWithTag:202];
-        UIImageView *snap=(UIImageView *)[bubble viewWithTag:220];
-        UILabel *body=(UILabel *)[bubble viewWithTag:203];
-        if(!snap || !snap.image)continue;
-        snap.image=nil;snap.hidden=YES;
-        if(body)body.hidden=NO;
+        if([bubble isKindOfClass:[Bubble class]])[(Bubble *)bubble dropStaticImage];
     }
     [bubbleSnapshots removeAllObjects];
     [bubbleSnapshotOrder removeAllObjects];
-    [snapshotScanned removeAllObjects];
     bubbleSnapshotBytes=0;
     snapshotWarmChat=0;snapshotWarmFrom=snapshotWarmTo=snapshotWarmCursor=0;
 }
-- (void)storeBubbleSnapshot:(UIImage *)image forKey:(NSString *)key {
-    if(!image || !key)return;
+- (void)storeBubbleSnapshot:(UIImage *)image forKey:(NSNumber *)key {
+    if(!image || !key || [bubbleSnapshots objectForKey:key])return;
     if(!bubbleSnapshots)bubbleSnapshots=[[NSMutableDictionary alloc] init];
     if(!bubbleSnapshotOrder)bubbleSnapshotOrder=[[NSMutableArray alloc] init];
-    if(!snapshotScanned)snapshotScanned=[[NSMutableSet alloc] init];
-    if([bubbleSnapshots objectForKey:key]){
-        [bubbleSnapshotOrder removeObject:key];
-        [bubbleSnapshotOrder addObject:key];
-        return;
-    }
     NSUInteger bytes=(NSUInteger)MAX(1.0,image.size.width*image.size.height*4.0);
     while([bubbleSnapshotOrder count] && ([bubbleSnapshotOrder count]>=20 || bubbleSnapshotBytes+bytes>2*1024*1024)){
-        NSString *victim=[bubbleSnapshotOrder objectAtIndex:0];
+        NSNumber *victim=[bubbleSnapshotOrder objectAtIndex:0];
         UIImage *old=[bubbleSnapshots objectForKey:victim];
         if(old){
             NSUInteger oldBytes=(NSUInteger)MAX(1.0,old.size.width*old.size.height*4.0);
@@ -8185,7 +8500,8 @@ static NSString *ocRowGeometryPath(NSString *root,long long owner,long long cid,
 }
 - (void)warmBubbleSnapshots {
     if(devicePolicy.tier!=0 || !chat || !uiReady || transitioningPage || detailNavigation || leavingChat)return;
-    if(!table || table.dragging || table.decelerating || ![rows count])return;
+    if(!table || !active || selectedMessages || dismissibleChatSheet || table.dragging || table.decelerating || ![rows count])return;
+    if([self tableInteractionPending]){if(!touchingScreen)[self scheduleBubbleSnapshotWarm];return;}
     NSArray *visible=[table indexPathsForVisibleRows];
     if(![visible count])return;
     NSInteger first=NSIntegerMax,last=-1;
@@ -8195,35 +8511,25 @@ static NSString *ocRowGeometryPath(NSString *root,long long owner,long long cid,
     }
     if(last<0)return;
     long long cid=number(chat);
-    NSInteger from=MAX(0,first-8),to=MIN((NSInteger)[rows count]-1,last+8);
+    NSInteger from=MAX(0,first-5),to=MIN((NSInteger)[rows count]-1,last+5);
     if(snapshotWarmChat!=cid || snapshotWarmFrom!=from || snapshotWarmTo!=to){
         snapshotWarmChat=cid;snapshotWarmFrom=from;snapshotWarmTo=to;snapshotWarmCursor=from;
     }
     if(snapshotWarmCursor<from)snapshotWarmCursor=from;
     if(snapshotWarmCursor>to)return;
-    if(!bubbleSnapshots)bubbleSnapshots=[[NSMutableDictionary alloc] init];
-    if(!snapshotScanned)snapshotScanned=[[NSMutableSet alloc] init];
     NSInteger index=snapshotWarmCursor,examined=0,created=0;
-    while(index<=to && examined<8 && created<2){
+    while(index<=to && examined<8 && created<1){
         examined++;
         NSDictionary *row=[rows objectAtIndex:index];
         if([self minuteAtRow:index]<0 || [self isSystemNotice:row]){index++;continue;}
         OCMessageLayout *layout=[self layoutForMessage:row];
-        BOOL simple=layout && layout->text && !layout->quote && !layout->video && !layout->photo &&
-                    !layout->file && !layout->card && !layout->forward && layout->kind!=3;
-        if(!simple){index++;continue;}
-        CGFloat width=MAX(49,ceil(layout->size.width)+34),height=layout->size.height+21;
-        long long seq=number([row objectForKey:@"seq"]);
-        NSString *key=ocBubbleSnapshotKey(cid,seq,layout->text,width,height,layout->mine);
-        if(key && ![snapshotScanned containsObject:key]){
-            [snapshotScanned addObject:key];
-            if([snapshotScanned count]>1200)[snapshotScanned removeAllObjects];
-            if(![bubbleSnapshots objectForKey:key]){
-                if(!bubbleSnapshotOrder)bubbleSnapshotOrder=[[NSMutableArray alloc] init];
-                UIImage *image=ocRenderBubbleSnapshot(layout->text,width,height,layout->mine);
-                if(image)[self storeBubbleSnapshot:image forKey:key];
-                created++;
-            }
+        if(!layout || !layout->snapshotSerial){index++;continue;}
+        NSNumber *key=[NSNumber numberWithUnsignedInteger:layout->snapshotSerial];
+        if(![bubbleSnapshots objectForKey:key]){
+            CGFloat width=MAX(49,ceil(layout->size.width)+34),height=layout->size.height+21;
+            UIImage *image=ocRenderBubbleSnapshot(layout->text,width,height,layout->mine);
+            if(image)[self storeBubbleSnapshot:image forKey:key];
+            created++;
         }
         index++;
     }
@@ -8817,8 +9123,8 @@ static NSString *ocRowGeometryPath(NSString *root,long long owner,long long cid,
         if(bubble.outlined && (bubble!=outlinedBubble || row!=heldMessage))bubble.outlined=NO;
         UIView *quoteLabel=[container viewWithTag:208];
         quoteLabel.hidden=recalled || !quote;
-        name.hidden=bubble.hidden=holder.hidden=recalled;
-        if(recalled) { [self bindSelectionMark:cell row:row]; ocRecordCellBind(bindStart); return cell; }
+        name.hidden=bubble.hidden=holder.hidden=(layout==nil);
+        if(!layout) { [bubble setStaticImage:nil]; [self bindSelectionMark:cell row:row]; ocRecordCellBind(bindStart); return cell; }
         name.textColor=metadataInk;
         CGRect nameFrame=CGRectMake(mine?chatWidth-308:12,2+insetY,296,16);
         if(!CGRectEqualToRect(name.frame,nameFrame))name.frame=nameFrame;
@@ -8963,42 +9269,20 @@ static NSString *ocRowGeometryPath(NSString *root,long long owner,long long cid,
         }
         BOOL simpleText=!voiceMessage && !movie && !photo && !hasCard && !hasForward && !hasPacket &&
                         !hasFile && !hasMini && !quote && !layout->quote && layout->text && layout->kind!=3;
-        UIImageView *snapshotView=(UIImageView *)[bubble viewWithTag:220];
-        if(simpleText){
-            long long seq=number([row objectForKey:@"seq"]);
-            NSString *snapshotKey=ocBubbleSnapshotKey(number(chat),seq,layout->text,width,targetFrame.size.height,mine);
-            UIImage *snapshot=snapshotKey&&bubbleSnapshots?[bubbleSnapshots objectForKey:snapshotKey]:nil;
-            if(snapshot && !snapshotView){
-                snapshotView=[[[UIImageView alloc] initWithFrame:bubble.bounds] autorelease];
-                snapshotView.tag=220;
-                snapshotView.userInteractionEnabled=NO;
-                snapshotView.backgroundColor=[UIColor clearColor];
-                snapshotView.contentMode=UIViewContentModeScaleToFill;
-                [bubble addSubview:snapshotView];
-            }
-            if(snapshot){
-                snapshotView.image=snapshot;
-                snapshotView.frame=bubble.bounds;
-                snapshotView.hidden=bubble.outlined;
-                body.hidden=!bubble.outlined;
-            }else{
-                snapshotView.image=nil;
-                snapshotView.hidden=YES;
-                body.hidden=NO;
-            }
-        }else if(snapshotView){
-            snapshotView.hidden=YES;
-            snapshotView.image=nil;
-        }
+        UIImage *snapshot=simpleText && layout->snapshotSerial && !selectedMessages
+            ? [bubbleSnapshots objectForKey:[NSNumber numberWithUnsignedInteger:layout->snapshotSerial]] : nil;
+        [bubble setStaticImage:snapshot];
+        if(simpleText)body.hidden=snapshot && !bubble.outlined;
         [self bindSelectionMark:cell row:row];
     }
     ocRecordCellBind(bindStart);
     return cell;
 }
 - (void)dismissComposerKeyboard {
-    if(!editingMessage && !text.editing) return;
-    if(![text resignFirstResponder] || text.editing || editingMessage) {
-        [text endEditing:YES];
+    if(!editingMessage && ![self composerEditing]) return;
+    [self composerResign];
+    if([self composerEditing] || editingMessage) {
+        [self composerEndEditing];
         [window endEditing:YES];
     }
 }
@@ -9018,12 +9302,8 @@ static BOOL hitChatView(UIView *view,CGPoint point,UIView *source){
     NSTimeInterval now=[NSDate timeIntervalSinceReferenceDate];
     if(now-lastChatTap<0.05) return;
     lastChatTap=now;
-    if(!selectedMessages && [self openPendingAt:point])return;
+    if(selectedMessages || [self openPendingAt:point])return;
     NSIndexPath *path=[table indexPathForRowAtPoint:point];
-    if(selectedMessages) {
-        if(path && path.row<[rows count]) [self toggleSelectedAtIndex:path];
-        return;
-    }
     if(path && path.row<(NSInteger)[rows count]) {
         UITableViewCell *cell=[table cellForRowAtIndexPath:path];
         UIView *avatar=[cell viewWithTag:205];
@@ -9075,13 +9355,13 @@ static BOOL hitChatView(UIView *view,CGPoint point,UIView *source){
     NSString *excerpt=readableEmoji(quoteExcerpt(row));
     if([excerpt length]>60) excerpt=[[excerpt substringToIndex:NSMaxRange([excerpt rangeOfComposedCharacterSequenceAtIndex:59])] stringByAppendingString:@"…"];
     replyPreview.text=readableEmoji([NSString stringWithFormat:@"%@：%@",sender,[excerpt stringByReplacingOccurrencesOfString:@"\n" withString:@" "]]);
-    [self layout:text.editing];
-    [text becomeFirstResponder];
+        [self layout:[self composerEditing]];
+        [self composerBecomeFirstResponder];
 }
 - (void)clearComposerReply {
     [replySequence release]; replySequence=nil;
     replyPreview.text=nil;
-    if(chat) [self layout:text.editing];
+        if(chat) [self layout:[self composerEditing]];
 }
 - (NSString *)pasteText {
     Class pasteboard=NSClassFromString(@"UIPasteboard");
@@ -9091,7 +9371,7 @@ static BOOL hitChatView(UIView *view,CGPoint point,UIView *source){
 }
 - (void)pasteIntoComposer {
     NSString *value=[self pasteText];
-    if([value length]) text.text=[(text.text ?: @"") stringByAppendingString:value];
+        if([value length]) [self setComposerText:[([self composerText] ?: @"") stringByAppendingString:value]];
     [self updateSendGlyph];
 }
 - (void)showDismissibleChatSheet:(UIActionSheet *)sheet {
@@ -9128,7 +9408,7 @@ static BOOL hitChatView(UIView *view,CGPoint point,UIView *source){
         if(!inside && touch.window==contactAlert.window) [contactAlertInput resignFirstResponder];
         return;
     }
-    if(!uiReady || transitioningPage || (!chat && section!=0 && (section!=1 || searching || addMode)) || !touch || detailNavigation || mediaNavigation || photoPicker || previewPanel || stickerPanel || albumPanel) {
+    if(selectedMessages || !uiReady || transitioningPage || (!chat && section!=0 && (section!=1 || searching || addMode)) || !touch || detailNavigation || mediaNavigation || photoPicker || previewPanel || stickerPanel || albumPanel) {
         chatTouchIdentity=nil;chatTouchList=nil;
         return;
     }
@@ -9174,7 +9454,7 @@ static BOOL hitChatView(UIView *view,CGPoint point,UIView *source){
     if(chat && selectedMessages) [self refreshSelectionMarks];
 }
 - (void)chatLongPress {
-    if(!chatTouchIdentity || chatTapConsumed || selectedMessages || leavingChat || detailNavigation) return;
+    if(!chatTouchIdentity || chatTapConsumed || selectedMessages || transitioningPage || leavingChat || detailNavigation || dismissibleChatSheet) return;
 #if OC_MODERN_SDK
     if(chatTouchList==padList){
         if(!chat || !padList || padList.dragging || padList.decelerating || padSection>1)return;
@@ -9217,7 +9497,7 @@ static BOOL hitChatView(UIView *view,CGPoint point,UIView *source){
     if(!hitChatView(bubble,point,table) && (notice || !hitChatView([cell viewWithTag:208],point,table)))return;
     [heldMessage release];heldMessage=[row retain];
     chatTapConsumed=YES;[self endMessagePress];
-    if(!notice){outlinedBubble=[(Bubble *)bubble retain];outlinedBubble.outlined=YES;}
+    if(!notice && [bubble isKindOfClass:[Bubble class]]){outlinedBubble=[(Bubble *)bubble retain];outlinedBubble.outlined=YES;}
     [self dismissComposerKeyboard];
     UIActionSheet *sheet=[[UIActionSheet alloc] initWithTitle:nil delegate:self cancelButtonTitle:nil destructiveButtonTitle:nil otherButtonTitles:nil];
     if(!notice){
@@ -9243,7 +9523,7 @@ static BOOL hitChatView(UIView *view,CGPoint point,UIView *source){
             [self performSelector:@selector(openTappedImage:) withObject:tap afterDelay:.2];
         return;
     }
-    [text resignFirstResponder];
+    [self composerResign];
     NSDictionary *row=[tap objectAtIndex:0];
     NSString *extension=movieExtension(row);
     if(isFileMessage(row)) {
@@ -9272,7 +9552,7 @@ static BOOL hitChatView(UIView *view,CGPoint point,UIView *source){
     quoteHighlightSeq=0;
     for(NSUInteger i=0;i<[rows count];i++) if(number([[rows objectAtIndex:i] objectForKey:@"seq"])==seq) {
         UITableViewCell *cell=[table cellForRowAtIndexPath:[NSIndexPath indexPathForRow:i inSection:0]];
-        [self updateQuoteHighlightForCell:cell sequence:seq];
+        [self bindSelectionMark:cell row:[rows objectAtIndex:i]];
         break;
     }
 }
@@ -9304,6 +9584,7 @@ static BOOL hitChatView(UIView *view,CGPoint point,UIView *source){
             return;
         }
     }
+    if([NSDate timeIntervalSinceReferenceDate]<historyRetryAt){[self setStatus:OCT(@"请稍后重试",@"Try again shortly")];return;}
     [self request:@"messages.getHistory" params:[NSDictionary dictionaryWithObjectsAndKeys:chat,@"chat_id",@"around",@"dir",target,@"anchor_seq",[NSNumber numberWithInt:20],@"limit",known,@"known",nil]];
 }
 - (void)openPendingPeer {
@@ -9312,6 +9593,15 @@ static BOOL hitChatView(UIView *view,CGPoint point,UIView *source){
     if(!busy)[self request:@"chats.openDirect" params:pair(@"peer_user_id",peer)];
 }
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)path {
+    // Multi-select uses UIKit's row callback only. Never look up a potentially
+    // different row from a delayed screen coordinate after a live insertion.
+    if(t==table && chat && selectedMessages){
+        // UIKit owns path. Finish using it before clearing the native selection.
+        if(!transitioningPage && !leavingChat && !dismissibleChatSheet && !detailNavigation && !deletionQueued)
+            [self toggleSelectedAtIndex:path];
+        finishTap(t,path,NO);
+        return;
+    }
     finishTap(t,path,!(chat && t==table) && !chatTapConsumed);
 #if OC_MODERN_SDK
     if(t==padList){
@@ -9344,18 +9634,28 @@ static BOOL hitChatView(UIView *view,CGPoint point,UIView *source){
     if([self allowMasterSelection])[self selectMasterRow:selection index:rowIndex];
 }
 - (void)selectMasterRow:(NSDictionary *)row index:(NSUInteger)rowIndex {
-    if(section==2 && !chat) {
-        NSString *route=field(row,@"route");
-        if([route isEqual:@"apps"]) [self service:@"miniHub" title:OCT(@"小程序",@"Mini apps") data:pair(@"account",[NSNumber numberWithLongLong:uid])];
-        else if(route && ![route isEqual:@"moments"]) [self service:route title:field(row,@"title") data:nil];
-        else [self openMomentsFor:nil];
-        return;
-    }
-    if(section==3 && !chat) {
-        if(rowIndex==0) [self openUserDetail:[NSNumber numberWithLongLong:uid]];
-        else if(rowIndex==1) [self openMyReports];
-        else if(rowIndex==2) [self openWallet];
-        else if(rowIndex==3) [self openSettings];
+    if(!chat && (section==2 || section==3)){
+        // Compact, split, and conversation-side selections all arrive here.
+        // Capture identity before opening a page can change the master data.
+#if OC_MODERN_SDK
+        NSString *rootKey=tabletLayout?OCPadRootKey(section,field(row,@"route"),rowIndex):nil;
+#endif
+        if(section==2) {
+            NSString *route=field(row,@"route");
+            if([route isEqual:@"apps"]) [self service:@"miniHub" title:OCT(@"小程序",@"Mini apps") data:pair(@"account",[NSNumber numberWithLongLong:uid])];
+            else if(route && ![route isEqual:@"moments"]) [self service:route title:field(row,@"title") data:nil];
+            else [self openMomentsFor:nil];
+        }else {
+            if(rowIndex==0) [self openUserDetail:[NSNumber numberWithLongLong:uid]];
+            else if(rowIndex==1) [self openMyReports];
+            else if(rowIndex==2) [self openWallet];
+            else if(rowIndex==3) [self openSettings];
+        }
+#if OC_MODERN_SDK
+        if(detailNavigation && rootKey){
+            [padDetailKey release];padDetailKey=[rootKey copy];
+        }
+#endif
         return;
     }
     if(searching) {
@@ -9441,7 +9741,7 @@ static BOOL hitChatView(UIView *view,CGPoint point,UIView *source){
     return [self detailPath:@"moments" identifier:momentUser ?: [NSNumber numberWithInt:0]];
 }
 - (void)discardFeed {
-    lastFeedSuccess=0;feedFailures=0;feedDue=0;feedDirty=feedInitial=feedRequested=feedToTop=NO;
+    feedDirty=feedInitial=feedRequested=feedToTop=NO;
     [self cancelPendingComment];
     pendingLikeID=0;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(sendPendingLike) object:nil];
@@ -9467,8 +9767,7 @@ static NSDictionary *validFeed(NSDictionary *cache){
 }
 - (void)queueEntryRefresh:(NSDictionary *)cache {
     if(!showingMoments || displayedMoment)return;
-    feedInitial=OCRefreshOnOpen(cache!=nil,lastFeedScope==number(momentUser),
-                               [NSDate timeIntervalSinceReferenceDate]-lastFeedSuccess);
+    feedInitial=OCRefreshOnOpen(cache!=nil);
     if(feedInitial || feedRequested)[self refreshVisibleFeed];
 }
 - (void)feedReadFinished:(NSArray *)delivery {
@@ -9512,6 +9811,12 @@ static NSDictionary *validFeed(NSDictionary *cache){
     return [NSDictionary dictionaryWithObjectsAndKeys:identifier,@"moment_id",[momentUser ?: [NSNumber numberWithInt:0] stringValue],@"cache_scope",nil];
 }
 - (void)fetchMomentsBefore:(NSNumber *)cursor {
+    // First-page requests already acquired the shared slot in refreshVisibleFeed.
+    if(number(cursor)>0){
+        NSTimeInterval now=[NSDate timeIntervalSinceReferenceDate];
+        if(now<feedDue){[self setStatus:OCT(@"请稍后再试",@"Try again shortly")];return;}
+        feedDue=now+3;
+    }
     NSMutableDictionary *params=[NSMutableDictionary dictionaryWithObjectsAndKeys:cursor,@"before_id",[NSNumber numberWithInt:20],@"limit",nil];
     if(momentUser) [params setObject:momentUser forKey:@"user_id"];
     else [params setObject:@"friends" forKey:@"scope"];
@@ -9555,7 +9860,7 @@ static NSDictionary *validFeed(NSDictionary *cache){
     BOOL nested=detailNavigation!=nil;
     showingMoments=YES;
     if(nested){[self prepareDetailChild:OCT(@"朋友圈",@"Moments")];detailPage.momentRoute=1;detailPage.returnAction=@selector(closeMoments);}
-    else{[self presentDetailAnimated:NO];[self beginLayerTransition:detailNavigation.view entering:YES];}
+    else{[self presentDetailAnimated:NO];}
     momentAuthorDetail=NO;
     [momentUser release]; momentUser=[who retain];
     [displayedMoment release]; displayedMoment=nil;
@@ -9586,7 +9891,7 @@ static NSDictionary *validFeed(NSDictionary *cache){
 - (void)closeMoments {
     if(transitioningPage || !showingMoments || (!nativeReturning && detailNavigation.topViewController!=detailPage))return;
     if(detailPage.momentRoute==4 && noticeSource){
-        [self leaveCommentBar];
+        [self resetNoticeComment];
         [displayedMoment release];displayedMoment=nil;
         [noticeSnapshot release];noticeSnapshot=nil;noticeSource=nil;
         detailPage.returnAction=NULL;detailPage.momentRoute=0;showingMoments=NO;
@@ -9909,7 +10214,7 @@ static NSDictionary *validFeed(NSDictionary *cache){
     [self layoutFixedInput];
 }
 - (void)layoutFixedInput {
-    if(!fixedInputBar) return;
+    if(!fixedInputBar || fixedInputBar.superview!=detailPage.view) return;
     CGFloat bottom=detailPage.view.bounds.size.height;
     CGFloat inset=44+detailKeyboardHeight;
     fixedInputBar.frame=CGRectMake(0,MAX(44,bottom-inset),[self detailWidth],44);
@@ -9918,12 +10223,13 @@ static NSDictionary *validFeed(NSDictionary *cache){
     view.scrollIndicatorInsets=view.contentInset;
 }
 - (void)layoutContactAlert {
-    UIView *parent=contactAlert.superview;
+    UIAlertView *activeAlert=contactAlert ?: customTitleAlert;
+    UIView *parent=activeAlert.superview;
     if(!parent) return;
     CGPoint center=contactAlertCenter;
     CGFloat keyboardTop=parent.bounds.size.height-detailKeyboardHeight;
-    if(detailKeyboardHeight>0) center.y=MAX(contactAlert.bounds.size.height/2+12,MIN(center.y,keyboardTop-contactAlert.bounds.size.height/2-12));
-    contactAlert.center=center;
+    if(detailKeyboardHeight>0) center.y=MAX(activeAlert.bounds.size.height/2+12,MIN(center.y,keyboardTop-activeAlert.bounds.size.height/2-12));
+    activeAlert.center=center;
 }
 - (void)detailKeyboardShown:(NSNotification *)note {
     id value=[[note userInfo] objectForKey:@"UIKeyboardBoundsUserInfoKey"];
@@ -9942,7 +10248,7 @@ static NSDictionary *validFeed(NSDictionary *cache){
 #if OC_MODERN_SDK
     if(tabletLayout && !login.hidden)[self layoutPadLogin];
 #endif
-    if(chat && text.editing)[self layout:YES];
+    if(chat && [self composerEditing])[self layout:YES];
     [self layoutContactAlert];
     [self layoutFixedInput];
     if(momentDraft && [momentDraft isFirstResponder]) {
@@ -10026,6 +10332,19 @@ static NSDictionary *validFeed(NSDictionary *cache){
     NSArray *ids=[[detailRows objectAtIndex:index.row] objectForKey:@"thumbnails"];
     NSUInteger position=sender.tag-330;
     if(position<[ids count]) [self showMomentPhoto:[ids objectAtIndex:position]];
+}
+// A notification reuses the data page across posts. A trip to the author
+// profile retains the original post and must keep its draft.
+- (void)resetNoticeComment {
+    [self cancelMomentReply];
+    UIView *barView=momentCommentBar ?: [detailPage.view viewWithTag:9821];
+    UITextField *field=momentComment ?: (UITextField *)[barView viewWithTag:9822];
+    [field resignFirstResponder];
+    field.text=@"";
+    field.leftView=nil;
+    if(barView && fixedInputBar==barView)[self hideFixedInput];
+    else [barView removeFromSuperview];
+    [self leaveCommentBar];
 }
 - (void)leaveCommentBar {
     [self cancelPendingComment];
@@ -10123,7 +10442,8 @@ static NSDictionary *validFeed(NSDictionary *cache){
 }
 - (void)sendInlineComment {
     [self cancelPendingComment];
-    if(!displayedMoment || !momentComment || !showingMoments)return;
+    if(!displayedMoment || !momentComment || !showingMoments || detailNavigation.topViewController!=detailPage ||
+       momentCommentBar.superview!=detailPage.view || fixedInputBar!=momentCommentBar)return;
     NSString *value=[momentComment.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if(![value length])return;
     if([value length]>500){[self notify:OCT(@"评论过长",@"Comment too long") message:OCT(@"最多 500 字",@"Maximum 500 characters")];return;}
@@ -10422,8 +10742,7 @@ static NSDictionary *validFeed(NSDictionary *cache){
     }
     NSDictionary *fresh=page?momentPage(result):nil;
     if(fresh && !cursor){
-        lastFeedScope=number(scope);lastFeedSuccess=[NSDate timeIntervalSinceReferenceDate];
-        if(showingMoments && number(momentUser)==lastFeedScope)feedInitial=NO;
+        if(showingMoments && number(momentUser)==number(scope))feedInitial=NO;
     }
     NSArray *incoming=[fresh objectForKey:@"moments"];
     NSDictionary *created=creating?momentEntity(record([result objectForKey:@"moment"]) ?: result,NO):nil;
@@ -10624,7 +10943,7 @@ static NSDictionary *validFeed(NSDictionary *cache){
         id value=[record([result objectForKey:@"user"]) objectForKey:flag] ?: [result objectForKey:flag];
         if(plainValue(value)){[person setObject:value forKey:flag];[profile setObject:value forKey:flag];}
     }
-    id balance=[result objectForKey:@"coin_balance"] ?: [result objectForKey:@"coins"];
+    id balance=[result objectForKey:@"coin_balance"] ?: [result objectForKey:@"coins"] ?: [result objectForKey:@"balance"];
     if(balance && [balance respondsToSelector:@selector(longLongValue)]) [profile setObject:[NSNumber numberWithLongLong:number(balance)] forKey:@"coin_balance"];
     [profile setObject:person forKey:@"user"];
     [meProfile release]; meProfile=[profile copy];
@@ -10641,7 +10960,12 @@ static NSDictionary *validFeed(NSDictionary *cache){
         if(scratchPending)return YES;
         NSDictionary *st=record([result objectForKey:@"status"]) ?: result;
         scratchLeft=availableTickets(st);
-        NSString *today=firstText(st,@"today_reward total_reward reward coin_reward");
+        id balance=[st objectForKey:@"coin_balance"] ?: [st objectForKey:@"coins"] ?:
+            [st objectForKey:@"balance"] ?: [result objectForKey:@"coin_balance"] ?:
+            [result objectForKey:@"coins"] ?: [result objectForKey:@"balance"];
+        if(balance && [balance respondsToSelector:@selector(longLongValue)]) [self saveCoinBalance:balance];
+        NSString *today=[self scratchRewardFromStatus:st];
+        if(!today) today=[self scratchRewardFromStatus:result];
         if(scratchLeft==0 && today){ [self finishService:@"me.scratch.play" result:pair(@"total_reward",today) params:nil];return YES;}
         if([detailPage.title isEqual:OCT(@"旧币",@"Coins")]) [self renderWallet];
         return YES;
@@ -10652,25 +10976,38 @@ static NSDictionary *validFeed(NSDictionary *cache){
         NSString *prize=firstText(result,@"total_reward reward amount coin_reward");
         if(prize) [ticket setObject:prize forKey:@"total_reward"];
         if(![ticket objectForKey:@"coin_balance"] && [ticket objectForKey:@"balance"]) [ticket setObject:[ticket objectForKey:@"balance"] forKey:@"coin_balance"];
+        if(![ticket objectForKey:@"coin_balance"] && [ticket objectForKey:@"coins"]) [ticket setObject:[ticket objectForKey:@"coins"] forKey:@"coin_balance"];
         [self finishService:method result:ticket params:nil]; return YES;
     }
     if([method isEqual:@"me.checkin"]) {
         saveCache([NSDictionary dictionaryWithObject:[NSDate date] forKey:@"date"],[self checkinPath]);
-        [self saveCoinBalance:[result objectForKey:@"coin_balance"]];
+        [self saveCoinBalance:[result objectForKey:@"coin_balance"] ?:
+            [result objectForKey:@"coins"] ?: [result objectForKey:@"balance"]];
         if([detailPage.title isEqual:OCT(@"旧币",@"Coins")]) [self renderWallet];
         [self notify:number([result objectForKey:@"already_checked"])?OCT(@"今天已签到",@"Already checked in"):OCT(@"签到成功",@"Checked in")
             message:[NSString stringWithFormat:OCT(@"旧币奖励 %lld",@"Reward: %lld coins"),number([result objectForKey:@"coin_reward"])]];
         return YES;
     }
     if([method isEqual:@"titles.catalog"]) {
-        if(![result isKindOfClass:[NSDictionary class]]) return YES;
+        if(![result isKindOfClass:[NSDictionary class]]) {
+            titlePriceValid=NO; titleCustomPrice=0;
+            if(showingTitleCatalog) [self renderTitleCatalog];
+            else if([detailPage.title isEqual:OCT(@"旧币",@"Coins")]) [self renderWallet];
+            return YES;
+        }
         BOOL recognized=[result objectForKey:@"owned"] || [result objectForKey:@"catalog"] || [result objectForKey:@"titles"] || [result objectForKey:@"items"];
         if(recognized) {
             [titleItems release]; titleItems=[[NSMutableArray alloc] initWithArray:[self titleEntriesFromCatalogResult:result]];
             id price=[result objectForKey:@"custom_price"] ?: [result objectForKey:@"customPrice"];
-            if(price && [price respondsToSelector:@selector(longLongValue)]) titleCustomPrice=number(price);
+            BOOL priceValid=price && [price respondsToSelector:@selector(longLongValue)];
+            long long parsed=priceValid?number(price):0;
+            titleCustomPrice=parsed;
+            titlePriceValid=(priceValid && parsed>0);
             titleCatalogLoaded=YES; titleLoadFailed=NO;
             [self saveTitleCatalogCache];
+        }else{
+            // A malformed catalog response cannot confirm any cached quote.
+            titlePriceValid=NO; titleCustomPrice=0;
         }
         id balance=[result objectForKey:@"coin_balance"] ?: [result objectForKey:@"coins"];
         if(balance && [balance respondsToSelector:@selector(longLongValue)]) [self saveCoinBalance:balance];
@@ -10842,6 +11179,8 @@ static NSDictionary *validFeed(NSDictionary *cache){
         unlink([old fileSystemRepresentation]);
         if([chat isEqual:cid]) {
             ++historyReadEpoch;
+            openingReadPending=fillingOpening=loadingOlder=NO;
+            openingFillAttempted=YES;
             readingHistory=NO;
             historyLoaded=NO;
             stampReady=0;
@@ -11034,7 +11373,7 @@ static NSDictionary *validFeed(NSDictionary *cache){
         }
         [profileShareCard release]; profileShareCard=nil;
         if(number([params objectForKey:@"type"])==8){
-            if(detailNavigation.topViewController==detailPage)[detailNavigation popViewControllerAnimated:ocMotion];
+            if(miniShareSource)[self backFromDestinations];
             [self notify:OCT(@"小程序已分享",@"Mini app shared") message:nil];
         } else { [self backFromDestinations]; [self notify:OCT(@"名片已分享",@"Card shared") message:nil]; }
         return YES;
@@ -11071,7 +11410,7 @@ static NSDictionary *validFeed(NSDictionary *cache){
 - (void)openForm:(NSString *)method title:(NSString *)title hint:(NSString *)hint parameters:(NSDictionary *)parameters {
     if(remarkField) return;
     formFromOutside=detailNavigation==nil;
-    if(formFromOutside){[self presentDetailAnimated:NO];[self beginLayerTransition:detailNavigation.view entering:YES];}
+    if(formFromOutside){[self presentDetailAnimated:NO];}
     NSMutableDictionary *options=[NSMutableDictionary dictionaryWithDictionary:parameters ?: [NSDictionary dictionary]];
     [options setObject:title forKey:@"title"];
     [options setObject:hint ?: @"" forKey:@"placeholder"];
@@ -11417,21 +11756,32 @@ static NSDictionary *validFeed(NSDictionary *cache){
 }
 - (void)startMessageSelection {
     if(selectedMessages || !chat) return;
-    selectedMessages=[[NSMutableSet alloc] initWithObjects:[heldMessage objectForKey:@"seq"],nil];
+    NSDictionary *current=messageAtSequence(rows,number([heldMessage objectForKey:@"seq"]));
+    if(!current || !OCSelectionID(current,number(chat)) || [self hiddenChatMessage:current])return;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(chatLongPress) object:nil];
+    chatTouchIdentity=nil;chatTouchList=nil;
+    selectedMessages=[[NSMutableSet alloc] initWithCapacity:20];
+    OCToggleMessage(selectedMessages,current,number(chat),NO);
     [self hideAttachmentMenu];
     [self dismissComposerKeyboard];
     if(!selectionBar) {
         selectionBar=[[UIToolbar alloc] initWithFrame:composer.bounds];
         selectionBar.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
         UIBarButtonItem *cancel=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel target:self action:@selector(selectionAction:)] autorelease];
-        selectionCountItem=[[[UIBarButtonItem alloc] initWithTitle:OCT(@"已选 0 条",@"0 selected") style:UIBarButtonItemStylePlain target:nil action:NULL] autorelease];
-        selectionCountItem.enabled=NO;
+        // A fixed, non-interactive standard label keeps the toolbar's item
+        // array and button widths stable as the count changes on OS 2.
+        selectionCountLabel=label(CGRectMake(0,0,69,28),12);
+        selectionCountLabel.textAlignment=UITextAlignmentCenter;
+        selectionCountLabel.adjustsFontSizeToFitWidth=YES;
+        selectionCountLabel.textColor=[UIColor whiteColor];
+        selectionCountLabel.userInteractionEnabled=NO;
+        UIBarButtonItem *countItem=[[[UIBarButtonItem alloc] initWithCustomView:selectionCountLabel] autorelease];
         selectionReportItem=[[[UIBarButtonItem alloc] initWithTitle:OCT(@"举报",@"Report") style:UIBarButtonItemStyleBordered target:self action:@selector(selectionAction:)] autorelease];
         selectionDeleteItem=[[[UIBarButtonItem alloc] initWithTitle:OCT(@"删除",@"Delete") style:UIBarButtonItemStyleBordered target:self action:@selector(selectionAction:)] autorelease];
         selectionForwardItem=[[[UIBarButtonItem alloc] initWithTitle:OCT(@"转发",@"Forward") style:UIBarButtonItemStyleBordered target:self action:@selector(selectionAction:)] autorelease];
         cancel.tag=1; selectionReportItem.tag=2; selectionDeleteItem.tag=3; selectionForwardItem.tag=4;
         UIBarButtonItem *space=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:NULL] autorelease];
-        selectionBar.items=[NSArray arrayWithObjects:cancel,selectionCountItem,space,selectionReportItem,selectionDeleteItem,selectionForwardItem,nil];
+        selectionBar.items=[NSArray arrayWithObjects:cancel,countItem,space,selectionReportItem,selectionDeleteItem,selectionForwardItem,nil];
         [composer addSubview:selectionBar];
     }
     selectionBar.hidden=NO;
@@ -11452,9 +11802,16 @@ static NSDictionary *validFeed(NSDictionary *cache){
     [self discardPresentationForSequences:sequences];
     [self reloadTable];
 }
+- (void)updateSelectionControls {
+    NSUInteger count=[selectedMessages count];
+    selectionCountLabel.text=[NSString stringWithFormat:OCT(@"已选 %lu 条",@"%lu selected"),(unsigned long)count];
+    BOOL enabled=count>0;
+    if(selectionReportItem.enabled!=enabled)selectionReportItem.enabled=enabled;
+    if(selectionDeleteItem.enabled!=enabled)selectionDeleteItem.enabled=enabled;
+    if(selectionForwardItem.enabled!=enabled)selectionForwardItem.enabled=enabled;
+}
 - (void)refreshSelectionMarks {
-    selectionCountItem.title=[NSString stringWithFormat:OCT(@"已选 %lu 条",@"%lu selected"),(unsigned long)[selectedMessages count]];
-    selectionReportItem.enabled=selectionDeleteItem.enabled=selectionForwardItem.enabled=[selectedMessages count]>0;
+    if(selectedMessages)[self updateSelectionControls];
     for(NSIndexPath *index in [table indexPathsForVisibleRows]) {
         if(index.row>=[rows count]) continue;
         UITableViewCell *cell=[table cellForRowAtIndexPath:index];
@@ -11463,19 +11820,19 @@ static NSDictionary *validFeed(NSDictionary *cache){
 }
 - (void)bindSelectionMark:(UITableViewCell *)cell row:(NSDictionary *)row {
     UIView *container=[cell.contentView viewWithTag:101];
-    NSNumber *seq=[row objectForKey:@"seq"];
-    if(seq && [selectedMessages containsObject:seq] && !isRecalled(row)){
+    id seq=[row objectForKey:@"seq"];
+    if(selectedMessages && number(seq)>0 && [selectedMessages containsObject:sidNumber(seq)] && !isRecalled(row)){
         UIColor *wanted=[UIColor colorWithRed:.58 green:.73 blue:.90 alpha:.72];
         if(container.backgroundColor!=wanted && ![container.backgroundColor isEqual:wanted])container.backgroundColor=wanted;
     } else [self updateQuoteHighlightForCell:cell sequence:number(seq)];
 }
 - (void)toggleSelectedAtIndex:(NSIndexPath *)index {
+    if(!index || index.section!=0 || (NSUInteger)index.row>=[rows count] || !selectedMessages)return;
     NSDictionary *row=[rows objectAtIndex:index.row];
-    NSNumber *seq=[row objectForKey:@"seq"];
-    if(number(seq)<=0 || OCSystemMessage(row) || [self hiddenChatMessage:row]) return;
-    if([selectedMessages containsObject:seq]) [selectedMessages removeObject:seq];
-    else if([selectedMessages count]<20) [selectedMessages addObject:seq];
-    [self refreshSelectionMarks];
+    if(!OCToggleMessage(selectedMessages,row,number(chat),[self hiddenChatMessage:row]))return;
+    [self updateSelectionControls];
+    UITableViewCell *cell=[table cellForRowAtIndexPath:index];
+    if(cell)[self bindSelectionMark:cell row:row];
 }
 - (void)resetReportPicker {
     [reportChoices release];reportChoices=nil;reportOffset=0;
@@ -11506,7 +11863,10 @@ static NSDictionary *validFeed(NSDictionary *cache){
     [self resetReportPicker];
     [selectedMessages release]; selectedMessages=nil;
     selectionBar.hidden=YES;
-    if(chat) [self refreshSelectionMarks];
+    if(chat){
+        [self refreshSelectionMarks];
+        if(!leavingChat && !transitioningPage)[self scheduleBubbleSnapshotWarm];
+    }
 }
 - (void)confirmLocalRemoval {
     if(deletionQueued)return;
@@ -11532,7 +11892,7 @@ static NSDictionary *validFeed(NSDictionary *cache){
         [self confirmLocalRemoval];
     } else {
         NSMutableArray *selection=[NSMutableArray array];
-        for(NSDictionary *row in rows) if([selectedMessages containsObject:[row objectForKey:@"seq"]] && !isRecalled(row) && number([row objectForKey:@"type"])!=5 && number([row objectForKey:@"type"])!=6) [selection addObject:row];
+        for(NSDictionary *row in rows) if([selectedMessages containsObject:sidNumber([row objectForKey:@"seq"])] && !isRecalled(row) && number([row objectForKey:@"type"])!=5 && number([row objectForKey:@"type"])!=6) [selection addObject:row];
         if(![selection count]) { [self notify:OCT(@"没有可转发的消息",@"Nothing to forward") message:nil]; return; }
         [self showDestinations:@"forwardText"];
         [forwardBundleRows release]; forwardBundleRows=[selection copy];
@@ -11693,7 +12053,6 @@ static NSDictionary *transcriptPart(NSString *raw,NSString *kind,cJSON *object){
     NSDictionary *record=[self forwardRecord:row];
     if(!record) { [self notify:OCT(@"无法展开聊天记录",@"Cannot open history") message:OCT(@"这条记录的内容不完整。",@"This record is incomplete.")]; return; }
     [self presentDetailAnimated:NO];
-    [self beginLayerTransition:detailNavigation.view entering:YES];
     showingForwardRecord=YES;
     detailPage.tableView.backgroundColor=chatPalette;
     detailPage.tableView.separatorStyle=UITableViewCellSeparatorStyleNone;
@@ -11842,7 +12201,8 @@ static BOOL matchesDirectory(NSDictionary *entry,NSString *query) {
     NSNumber *myID=[NSNumber numberWithLongLong:uid];
     NSDictionary *me=[meProfile objectForKey:@"user"] ?: [profiles objectForKey:[myID description]];
     NSString *myName=field(me,@"nickname") ?: field(me,@"username") ?: OCT(@"我",@"Me");
-    if(uid>0) [people addObject:[self cardChoiceWithID:myID title:[myName isEqual:OCT(@"我",@"Me")]?myName:[NSString stringWithFormat:OCT(@"%@（我）",@"%@ (me)"),myName] profile:me fallback:nil group:NO]];
+    if(uid>0) [people addObject:[self directoryItem:myID action:@"sendUserCard" title:myName person:me source:nil group:NO
+        note:[myName isEqual:OCT(@"我",@"Me")]?nil:OCT(@"（我）",@"(me)")]];
     for(NSDictionary *record in contactRows) {
         NSNumber *identifier=[record objectForKey:@"peer_user_id"];
         if(number(identifier)<=0 || number(identifier)==uid) continue;
@@ -11863,6 +12223,7 @@ static BOOL matchesDirectory(NSDictionary *entry,NSString *query) {
     [cardSearchField addTarget:self action:@selector(filterCardChoices) forControlEvents:UIControlEventEditingChanged];
     [detailPage setTopStrip:cardSearchStrip];
     [self updateCardPicker];
+    if(tabletLayout)[self commitConversationTransition];
 }
 - (void)toggleCardGroups {
     if(!showingCardPicker) return;
@@ -11894,19 +12255,17 @@ static BOOL matchesDirectory(NSDictionary *entry,NSString *query) {
     [self reloadAlphabetDetail];
 }
 - (void)showDestinations:(NSString *)action {
-    [self leavePositionedDetail];
-    BOOL invite=[action isEqual:@"inviteToGroup"], share=[action isEqual:@"profileShareDestination"];
+    BOOL mini=[action isEqual:@"miniDestination"];
+    if(!mini)[self leavePositionedDetail];
+    BOOL invite=[action isEqual:@"inviteToGroup"], share=mini || [action isEqual:@"profileShareDestination"];
     if(invite || share){[self prepareDetailChild:nil];detailPage.returnAction=@selector(backFromDestinations);}
     [self presentDetail];
     [detailPage directoryStyle:YES];showingDestinationsList=YES;
     [detailRows removeAllObjects]; detailPage.tableView.tableHeaderView=nil;
-    detailPage.title=invite?OCT(@"邀请好友入群",@"Invite friends"):((share || [action isEqual:@"miniDestination"])?OCT(@"分享给",@"Share to"):OCT(@"转发给",@"Forward to"));
+    detailPage.title=mini?OCT(@"分享小程序",@"Share mini app"):invite?OCT(@"邀请好友入群",@"Invite friends"):share?OCT(@"分享给",@"Share to"):OCT(@"转发给",@"Forward to");
     detailPage.pageAction=nil;
     detailPage.tableView.separatorStyle=UITableViewCellSeparatorStyleSingleLine;
     detailPage.tableView.tableFooterView=nil;
-    if(invite || share) {
-        detailPage.pageAction=nil;
-    }
     if(!destinationSearchStrip) {
         destinationSearchStrip=[searchStrip(&destinationSearchField,OCT(@"搜索",@"Search"),self,@selector(submitDestinationSearch)) retain];
         [destinationSearchField retain]; destinationSearchField.delegate=self;
@@ -11938,6 +12297,7 @@ static BOOL matchesDirectory(NSDictionary *entry,NSString *query) {
     [destinationChoices release]; destinationChoices=[detailRows copy];
     [self filterDestinationChoices];
     if(invite || share) [self pushDetailChild];
+    else if(tabletLayout)[self commitConversationTransition];
 }
 - (void)filterDestinationChoices {
     if(!showingDestinationsList) return;
@@ -11955,6 +12315,7 @@ static BOOL matchesDirectory(NSDictionary *entry,NSString *query) {
     [destinationSearchField resignFirstResponder];
     if(!showingDestinationsList || (!nativeReturning && detailNavigation.topViewController!=detailPage))return;
     showingDestinationsList=NO;
+    if(miniShareSource){[profileShareCard release];profileShareCard=nil;}
     [destinationChoices release];destinationChoices=nil;
     [self popDetailChild];
 }
@@ -12021,6 +12382,10 @@ static BOOL matchesDirectory(NSDictionary *entry,NSString *query) {
 }
 - (void)willPresentAlertView:(UIAlertView *)alert {
     if(alert.tag==40) contactAlertInput.frame=CGRectMake(17,(contactAlertChoice==6 || contactAlertChoice==9)?87:43,alert.bounds.size.width-34,30);
+    if(alert.tag==880){
+        customTitleInput.frame=CGRectMake(17,43,alert.bounds.size.width-34,30);
+        customTitleColors.frame=CGRectMake(17,87,alert.bounds.size.width-34,32);
+    }
 }
 - (void)didPresentAlertView:(UIAlertView *)alert {
     if(alert.tag==40) {
@@ -12028,8 +12393,69 @@ static BOOL matchesDirectory(NSDictionary *entry,NSString *query) {
         [contactAlertInput becomeFirstResponder];
         [self layoutContactAlert];
     }
+    if(alert.tag==880) {
+        contactAlertCenter=alert.center;
+        [customTitleInput becomeFirstResponder];
+        [self layoutContactAlert];
+    }
 }
 - (void)alertView:(UIAlertView *)alert didDismissWithButtonIndex:(NSInteger)index {
+    if(alert.tag==880){
+        NSString *name=[[[customTitleInput.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] copy] autorelease];
+        NSInteger colorIndex=customTitleColors ? customTitleColors.selectedSegmentIndex : 0;
+        customTitleInput.delegate=nil;
+        [customTitleInput release]; customTitleInput=nil;
+        [customTitleColors release]; customTitleColors=nil;
+        [customTitleAlert release]; customTitleAlert=nil;
+        [self clearPendingCustomTitle];
+        if(index!=1 || !token || !showingTitleCatalog) return;
+        if(![name length]){ [self notify:OCT(@"请输入称号名称",@"Enter a title") message:nil]; return; }
+        if(!titlePriceValid || titleCustomPrice<=0){
+            [self refreshTitleCatalog];
+            [self notify:OCT(@"报价已失效",@"Price unavailable")
+                   message:OCT(@"称号价格已变化或尚未刷新，请刷新后重试。",@"The title price is missing or stale. Refresh and try again.")];
+            return;
+        }
+        NSArray *colors=titleColorValues();
+        if(colorIndex<0 || colorIndex>=(NSInteger)[colors count]) colorIndex=0;
+        [pendingTitleName release]; pendingTitleName=[name copy];
+        [pendingTitleColor release]; pendingTitleColor=[[colors objectAtIndex:colorIndex] copy];
+        [pendingTitleToken release]; pendingTitleToken=[token copy];
+        pendingTitleUID=uid;
+        pendingTitlePrice=titleCustomPrice;
+        [self presentCustomTitleConfirmation];
+        return;
+    }
+    if(alert.tag==881){
+        NSString *name=[[pendingTitleName retain] autorelease];
+        NSString *color=[[pendingTitleColor retain] autorelease];
+        if(index!=1 || !token || !showingTitleCatalog || ![name length] || ![color length]){
+            [self clearPendingCustomTitle];
+            return;
+        }
+        if(uid!=pendingTitleUID || !pendingTitleToken || ![pendingTitleToken isEqual:token]){
+            [self clearPendingCustomTitle];
+            [self notify:OCT(@"账号已切换",@"Account changed")
+                   message:OCT(@"请重新发起称号创建。",@"Start the title creation again.")];
+            return;
+        }
+        if(!titlePriceValid || titleCustomPrice<=0){
+            [self clearPendingCustomTitle];
+            [self refreshTitleCatalog];
+            [self notify:OCT(@"报价已失效",@"Price unavailable")
+                   message:OCT(@"称号价格已变化或尚未刷新，请刷新后重试。",@"The title price is missing or stale. Refresh and try again.")];
+            return;
+        }
+        if(titleCustomPrice!=pendingTitlePrice){
+            pendingTitlePrice=titleCustomPrice;
+            [self presentCustomTitleConfirmation];
+            return;
+        }
+        [self clearPendingCustomTitle];
+        [self request:@"titles.createCustom" params:[NSDictionary dictionaryWithObjectsAndKeys:
+            name,@"name",name,@"text",color,@"color",nil]];
+        return;
+    }
     if(alert.tag!=40) return;
     NSString *query=[[[contactAlertInput.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] copy] autorelease];
     contactAlertInput.delegate=nil;
@@ -12147,6 +12573,7 @@ static BOOL matchesDirectory(NSDictionary *entry,NSString *query) {
     detailPage.title=OCT(@"视频与文件",@"Videos & files");
     detailPage.navigationItem.titleView=[self attachmentTabs:OCT(@"视频",@"Video") other:OCT(@"文件",@"Files") action:@selector(switchFiles:)];
     [self showLocalAttachments:NO];
+    if(tabletLayout)[self commitConversationTransition];
 }
 - (void)switchFiles:(UISegmentedControl *)control {
     if(chat && detailPage.navigationItem.titleView==control)[self showLocalAttachments:control.selectedSegmentIndex==1];
@@ -12193,6 +12620,7 @@ static BOOL matchesDirectory(NSDictionary *entry,NSString *query) {
     }
     detailPage.tableView.tableHeaderView=centeredPanel(form);
     [detailPage.tableView reloadData];
+    if(tabletLayout)[self commitConversationTransition];
 }
 - (void)reviewPacket {
     long long amount=[packetAmount.text longLongValue], count=packetCount?[packetCount.text longLongValue]:1;
@@ -12212,7 +12640,7 @@ static BOOL matchesDirectory(NSDictionary *entry,NSString *query) {
     else if([action isEqual:OCT(@"视频与文件",@"Videos & files")]) [self openVideoFiles];
     else if([action isEqual:OCT(@"分享名片",@"Share card")]) [self openCardPicker];
     else if([action isEqual:OCT(@"发红包",@"Send red packet")]) [self openPacketComposer];
-    else if([action isEqual:OCT(@"粘贴消息",@"Paste")]) { [self pasteIntoComposer]; [text becomeFirstResponder]; }
+    else if([action isEqual:OCT(@"粘贴消息",@"Paste")]) { [self pasteIntoComposer]; [self composerBecomeFirstResponder]; }
 }
 - (void)actionSheet:(UIActionSheet *)sheet willDismissWithButtonIndex:(NSInteger)index {
     if(sheet==dismissibleChatSheet)sheetClosing=YES;
@@ -12329,6 +12757,22 @@ static BOOL matchesDirectory(NSDictionary *entry,NSString *query) {
         if(!saveInterface(key,value)){control.on=!control.on;[self notify:OCT(@"设置保存失败",@"Cannot save settings") message:nil];return;}
         ocMotion=!control.on;[UIView setAnimationsEnabled:ocMotion];
         [self renderGeneral];return;
+    }
+    if([key isEqual:@"keepPadPortraitSidebar"]){
+        if(!saveInterface(key,value)){control.on=!control.on;[self notify:OCT(@"设置保存失败",@"Cannot save settings") message:nil];return;}
+#if OC_MODERN_SDK
+        BOOL wasSplitPad=[self splitPad] && login.hidden;
+        OCPadKeepPortraitSidebar=tabletLayout && control.on;
+        // Keep the live switch and its cell attached throughout the resize.
+        NSUInteger index=[detailRows indexOfObjectIdenticalTo:entry];
+        if(index!=NSNotFound){
+            NSMutableDictionary *updated=[NSMutableDictionary dictionaryWithDictionary:entry];
+            [updated setObject:value forKey:@"enabled"];
+            [detailRows replaceObjectAtIndex:index withObject:updated];
+        }
+        [self animatePadPortraitLayoutChangeFromSplit:wasSplitPad];
+#endif
+        return;
     }
     if([detailPage.title isEqual:OCT(@"消息通知",@"Notifications")]){
         NSMutableDictionary *policy=[NSMutableDictionary dictionaryWithDictionary:[self notificationOptions] ?: [NSDictionary dictionary]];
@@ -12490,7 +12934,7 @@ static UIImage *cardEmblem(NSString *art) {
     if(number(identifier)<=0) { [self notify:OCT(@"这张名片缺少编号",@"Card ID missing") message:nil]; return; }
     if([[card objectForKey:@"group"] boolValue]) {
         [detailGroup release]; detailGroup=[identifier retain];
-        [self presentDetail]; [self renderDetail];
+        [self presentProfileRoot];
         if(![[NSFileManager defaultManager] fileExistsAtPath:[self detailPath:@"group" identifier:identifier]] && !busy)
             [self request:@"chats.preview" params:[NSDictionary dictionaryWithObject:identifier forKey:@"chat_id"]];
     } else [self openUserDetail:identifier];
@@ -12514,7 +12958,7 @@ static UIImage *cardEmblem(NSString *art) {
     NSString *body=[self cardBody:entry group:group];
     if(!body || !chat) return;
     [self closeDetail];
-    [self request:@"messages.send" params:[NSDictionary dictionaryWithObjectsAndKeys:chat,@"chat_id",[NSNumber numberWithInt:7],@"type",body,@"body",[NSNumber numberWithUnsignedInt:1+arc4random()%2147483647],@"random_id",nil]];
+    [self request:@"messages.send" params:[NSDictionary dictionaryWithObjectsAndKeys:chat,@"chat_id",[NSNumber numberWithInt:7],@"type",body,@"body",pendingID(),@"random_id",nil]];
 }
 - (void)startProfileShare {
     if(!detailNavigation || (!detailUser && !detailGroup)) return;
@@ -12605,7 +13049,7 @@ static UIImage *cardEmblem(NSString *art) {
         NSString *mime=file?@"application/octet-stream":voice?([ext isEqual:@"aac"]?@"audio/aac":@"audio/mp4"):
             ([ext isEqual:@"mov"]?@"video/quicktime":([ext isEqual:@"3gp"]?@"video/3gpp":@"video/mp4"));
         NSDictionary *params=[NSDictionary dictionaryWithObjectsAndKeys:chat,@"chat_id",path,@"source",name,@"filename",mime,@"mime",[NSNumber numberWithLongLong:uid],@"uid",
-            [NSNumber numberWithInt:voice?3:4],@"type",[NSNumber numberWithUnsignedInt:1+arc4random()%2147483647],@"random_id",nil];
+            [NSNumber numberWithInt:voice?3:4],@"type",pendingID(),@"random_id",nil];
         [self closeDetail];
         [self queueChatItem:params];
         return;
@@ -12656,8 +13100,9 @@ static UIImage *cardEmblem(NSString *art) {
 
     if([action isEqual:@"profileShare"]) { [self startProfileShare]; return; }
     if([action isEqual:@"miniDestination"] || [action isEqual:@"profileShareDestination"]) {
+        if(!identifier || number(identifier)<=0)return;
         NSString *body=[profileShareCard objectForKey:@"body"];
-        if(body) [self request:@"messages.send" params:[NSDictionary dictionaryWithObjectsAndKeys:identifier,@"chat_id",[NSNumber numberWithInt:[action isEqual:@"miniDestination"]?8:7],@"type",body,@"body",[NSNumber numberWithUnsignedInt:1+arc4random()%2147483647],@"random_id",[NSNumber numberWithBool:YES],@"local_profile_share",nil]];
+        if(body) [self request:@"messages.send" params:[NSDictionary dictionaryWithObjectsAndKeys:identifier,@"chat_id",[NSNumber numberWithInt:[action isEqual:@"miniDestination"]?8:7],@"type",body,@"body",pendingID(),@"random_id",[NSNumber numberWithBool:YES],@"local_profile_share",nil]];
         return;
     }
 
@@ -12667,9 +13112,11 @@ static UIImage *cardEmblem(NSString *art) {
     if([action isEqual:@"groupNick"]) { [self openContactForm:[NSNumber numberWithInt:4]]; return; }
     if([action isEqual:@"invite"]) { [self showDestinations:@"inviteToGroup"]; return; }
     if([action isEqual:@"inviteToGroup"] && detailGroup) {
+        if(!identifier || number(identifier)<=0)return;
         [self request:@"chats.invite" params:[NSDictionary dictionaryWithObjectsAndKeys:detailGroup,@"chat_id",[NSArray arrayWithObject:identifier],@"user_ids",nil]]; return;
     }
     if([action isEqual:@"enterGroup"]) {
+        if(!identifier || number(identifier)<=0)return;
         NSDictionary *info=[NSDictionary dictionaryWithContentsOfFile:[self detailPath:@"group" identifier:identifier]];
         NSMutableDictionary *dialog=[NSMutableDictionary dictionaryWithDictionary:[info objectForKey:@"chat"] ?: [NSDictionary dictionary]];
         [dialog setObject:identifier forKey:@"chat_id"];
@@ -12679,6 +13126,7 @@ static UIImage *cardEmblem(NSString *art) {
     if([action isEqual:@"searchMessages"]) { [self openMessageSearch]; return; }
     if([action isEqual:@"remoteSearch"] && searchParams) { [self fetchMoreSearchResults]; return; }
     if([action isEqual:@"jumpSearch"]) {
+        if(!identifier || number(identifier)<=0)return;
         if(!chat) return;
         NSArray *jump=[NSArray arrayWithObjects:chat,identifier,[NSNumber numberWithUnsignedInteger:historyGeneration],nil];
         [self closeDetail];
@@ -12687,13 +13135,14 @@ static UIImage *cardEmblem(NSString *art) {
     }
     if([action isEqual:@"forwardImage"]) { [self showMomentPhoto:identifier]; return; }
     if([action isEqual:@"forwardText"] && (heldMessage || [forwardBundleRows count])) {
+        if(!identifier || number(identifier)<=0)return;
         NSString *rawBody=field(heldMessage,@"body");
         NSString *value=[forwardBundleRows count]?[self encodedForward]:(rawBody ?: bodyText(heldMessage));
         if(!value) return;
         NSNumber *type=[NSNumber numberWithLongLong:[forwardBundleRows count]?1:MAX(1,number([heldMessage objectForKey:@"type"]))];
-        NSMutableDictionary *out=[NSMutableDictionary dictionaryWithObjectsAndKeys:identifier,@"chat_id",value,@"text",value,@"body",type,@"type",[NSNumber numberWithUnsignedInt:1+arc4random()%2147483647],@"random_id",[NSNumber numberWithBool:YES],@"local_forward",nil];
+        NSMutableDictionary *out=[NSMutableDictionary dictionaryWithObjectsAndKeys:identifier,@"chat_id",value,@"text",value,@"body",type,@"type",pendingID(),@"random_id",[NSNumber numberWithBool:YES],@"local_forward",nil];
         id mid=[heldMessage objectForKey:@"media_id"];
-        if(![forwardBundleRows count] && number(mid)>0) [out setObject:[NSArray arrayWithObject:mid] forKey:@"forward_media_ids"];
+        if(mid && ![forwardBundleRows count] && number(type)!=7 && number(type)!=8 && number(mid)>0) [out setObject:[NSArray arrayWithObject:mid] forKey:@"forward_media_ids"];
         [self request:@"messages.send" params:out]; return;
     }
     if([self selectMomentAction:action identifier:identifier]) return;
@@ -12701,6 +13150,7 @@ static UIImage *cardEmblem(NSString *art) {
     else if([action isEqual:@"add"]) {
         [self openFriendVerification:identifier];
     } else if([action isEqual:@"message"]) {
+        if(!identifier || number(identifier)<=0)return;
         NSDictionary *contact=[[self contactForUser:identifier] retain];
         NSNumber *peer=[identifier retain];
         BOOL current=chat && number([activeDialog objectForKey:@"peer_user_id"])==number(peer);
@@ -12721,7 +13171,8 @@ static UIImage *cardEmblem(NSString *art) {
 }
 - (UIView *)conversationHost {
 #if OC_MODERN_SDK
-    if([self splitPad] && padPane && !padPane.hidden)return padPane;
+    if(OCUsesDetailPane(tabletLayout,login.hidden,screen.bounds.size.width,screen.bounds.size.height))
+        return padStage; // The stationary parent clips both halves of the push.
 #endif
     return screen;
 }
@@ -12729,24 +13180,14 @@ static UIImage *cardEmblem(NSString *art) {
     [self beginLayerTransition:[self conversationHost] entering:entering];
 }
 - (void)beginLayerTransition:(UIView *)view entering:(BOOL)entering {
-    if(changingMaster || !ocMotion){overlayEntering=NO;return;}
-    // Closing the expanded root reveals the master and the empty pane
-    // together. Child pops remain confined to the detail column.
-    if(transitioningPage || (!view.window && view!=window)) return;
-    if(overlayEntering && detailOverlay && entering && view==detailNavigation.view && tabletLayout){
-        overlayEntering=NO;view=[self conversationHost];
-    }
-    if(overlayEntering && detailOverlay && entering && view==detailNavigation.view) {
-        [self stopListMotion:table];
-        transitioningPage=YES;
-        navCaptureStart=navCaptureEnd=[NSDate timeIntervalSinceReferenceDate];
-        view.userInteractionEnabled=NO;
-        view.transform=CGAffineTransformMakeTranslation(tabletLayout?view.bounds.size.width:screen.bounds.size.width,0);
-        return;
-    }
-    if(view==detailNavigation.view)[self stopListMotion:detailPage.tableView];
-    else if(chat || view==screen || !tabletLayout)[self stopListMotion:table];
-    transitioningPage=conversationTransition=YES;
+    if(changingMaster || !ocMotion || transitioningPage || !view.window)return;
+#if OC_MODERN_SDK
+    if(tabletLayout && padRotating)return;
+    if([self splitPad] && login.hidden && !OCPadCanAnimate(screen,padPane,padStage,view))return;
+#endif
+    if(view!=[self conversationHost])[self stopListMotion:detailPage.tableView];
+    else if(chat || view==screen)[self stopListMotion:table];
+    transitioningPage=conversationTransition=transitionOpen=YES;
     liveTransitionView=[view retain];
     liveTransitionView.userInteractionEnabled=NO;
     navCaptureStart=navCaptureEnd=[NSDate timeIntervalSinceReferenceDate];
@@ -12754,69 +13195,30 @@ static UIImage *cardEmblem(NSString *art) {
     [CATransaction setValue:(id)kCFBooleanTrue forKey:kCATransactionDisableActions];
     CATransition *slide=[CATransition animation];
     slide.type=kCATransitionPush;
-
     slide.subtype=entering?kCATransitionFromRight:kCATransitionFromLeft;
-    slide.duration=.26;
+    slide.duration=OCRootSlideMS/1000.0;
     slide.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
     slide.removedOnCompletion=YES;
     [view.layer addAnimation:slide forKey:@"oldChatNavigation"];
 }
-- (void)overlayEntered:(NSString *)name finished:(NSNumber *)finished context:(void *)ctx {
-    if(!detailNavigation || ctx!=detailNavigation.view || slidingOut || !transitioningPage || conversationTransition)return;
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(settleOverlay:) object:detailNavigation.view];
-    detailNavigation.view.userInteractionEnabled=YES;
-    transitioningPage=NO;
-#if OC_MODERN_SDK
-    if(tabletLayout){[self layoutPadOverlay];[self recordPadGeometry];}
-#endif
-    [self scheduleMedia];
-}
-// Rotation or a suspended application can interrupt a UIKit animation.
-- (void)settleOverlay:(UIView *)view {
-    if(!transitioningPage || conversationTransition || !detailNavigation || view!=detailNavigation.view)return;
-    if(slidingOut){[self detailSlideStopped:nil finished:nil context:view];return;}
-    if(!overlayEntering){
-        view.transform=CGAffineTransformIdentity;
-        [self overlayEntered:nil finished:nil context:view];
-    }
-}
 - (void)commitConversationTransition {
-    if(tabletLayout && detailOverlay)[self syncPadReturn];
-#if OC_MODERN_SDK
-    // An animated tablet overlay is deliberately kept out of the hierarchy
-    // until this commit transaction. beginLayerTransition already opened the
-    // CATransaction and attached the pane push; gluing padShade into padPane
-    // here makes the transition see the real old -> new pane change, exactly
-    // like opening a conversation. Attaching it earlier made CATransition
-    // snapshot the new detail on both sides and swallow the source page.
-    if(tabletLayout && detailOverlay && deferOverlayAttach && padShade && padSheet && detailNavigation){
-        deferOverlayAttach=NO;
-        [self layoutPadOverlay];
-    }
-#endif
-    if(overlayEntering && transitioningPage && !conversationTransition) {
-        overlayEntering=NO;
-        [detailNavigation.view layoutIfNeeded];
-        [self performSelector:@selector(settleOverlay:) withObject:detailNavigation.view afterDelay:.55];
-        [UIView beginAnimations:nil context:detailNavigation.view]; [UIView setAnimationDuration:.26];
-        [UIView setAnimationCurve:UIViewAnimationCurveEaseInOut]; [UIView setAnimationDelegate:self];
-        [UIView setAnimationDidStopSelector:@selector(overlayEntered:finished:context:)];
-        detailNavigation.view.transform=CGAffineTransformIdentity;
-        [UIView commitAnimations]; return;
-    }
-    if(!conversationTransition) return;
+    if(tabletLayout && detailOverlay && !slidingOut)[self syncPadReturn];
+    if(!transitionOpen)return;
     [liveTransitionView layoutIfNeeded];
     navAnimationStart=[NSDate timeIntervalSinceReferenceDate];
+    transitionOpen=NO;
     [CATransaction commit];
-    [self performSelector:@selector(finishConversationTransition) withObject:nil afterDelay:.28];
+    [self performSelector:@selector(finishConversationTransition) withObject:nil afterDelay:(OCRootSlideMS+20)/1000.0];
 }
 - (void)finishConversationTransition {
-    if(!conversationTransition) return;
+    if(!conversationTransition)return;
+    if(transitionOpen)[self commitConversationTransition];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(finishConversationTransition) object:nil];
     conversationTransition=transitioningPage=NO;
     [liveTransitionView.layer removeAnimationForKey:@"oldChatNavigation"];
     liveTransitionView.userInteractionEnabled=YES;
-    if(liveTransitionView==screen && !chat) {
+    if(slidingOut)[self dismissDetailAnimated:NO];
+    if(liveTransitionView==screen && !chat && !detailOverlay) {
         [table.layer removeAnimationForKey:@"bounds"];
         [table.layer removeAnimationForKey:@"position"];
         [self stopListMotion:table];
@@ -12907,8 +13309,7 @@ static UIImage *cardEmblem(NSString *art) {
     if(!passiveRequest)[self setBusy:NO];
     BOOL fromDetail=openingDetailConversation;
     if(openingDetailConversation && detailNavigation) {
-        UIView *host=tabletLayout?[self conversationHost]:(detailNavigation.view.window ?: window);
-        [self beginLayerTransition:host entering:YES];
+        [self beginConversationTransition:YES];
         [self dismissDetailAnimated:NO];
     } else [self beginConversationTransition:YES];
     if(!fromDetail) { [chatReturnMoments release]; chatReturnMoments=nil; }
@@ -12974,7 +13375,7 @@ static UIImage *cardEmblem(NSString *art) {
     [pollWire release]; pollWire=[[Wire alloc] init];
 }
 - (NSDictionary *)dialogParams {
-    return [NSDictionary dictionaryWithObjectsAndKeys:[syncMeta objectForKey:@"since_ms"] ?: [NSNumber numberWithInt:0],@"since_ms",[NSNumber numberWithInt:200],@"limit",nil];
+    return OCDialogRequest(syncMeta);
 }
 - (NSDictionary *)settingsForDialog:(NSNumber *)identifier {
     if(!identifier) return nil;
@@ -13219,8 +13620,7 @@ static UIImage *cardEmblem(NSString *art) {
     if(number(cid)<=0) return;
     if(action==OCGroupInfo) {
         [detailGroup release]; detailGroup=[cid retain];
-        [self presentDetail];
-        [self renderDetail];
+        [self presentProfileRoot];
         [self request:@"chats.getInfo" params:[NSDictionary dictionaryWithObject:cid forKey:@"chat_id"]];
     } else if(action==OCMute || action==OCUnmute) {
         [self request:@"dialogs.setSettings" params:[NSDictionary dictionaryWithObjectsAndKeys:cid,@"chat_id",[NSNumber numberWithBool:action==OCMute],@"muted",[NSNumber numberWithInt:0],@"mute_until",nil]];
@@ -13239,20 +13639,22 @@ static UIImage *cardEmblem(NSString *art) {
     }
 }
 - (BOOL)advanceDialogs:(NSDictionary *)result {
-    long long old=number([syncMeta objectForKey:@"since_ms"]), now=number([result objectForKey:@"server_ms"]);
-    if(now<=old || number([result objectForKey:@"has_more"])) return YES;
-    [syncMeta setObject:[NSNumber numberWithLongLong:now] forKey:@"since_ms"];
-    if(saveCache(syncMeta,[self syncPath])) return YES;
-    [syncMeta setObject:[NSNumber numberWithLongLong:old] forKey:@"since_ms"];
-    return NO;
+    NSDictionary *next=OCDialogCheckpoint(syncMeta,result);
+    if(!next)return YES;
+    if(!saveCache(next,[self syncPath]))return NO;
+    [syncMeta setDictionary:next];
+    return YES;
 }
 - (BOOL)mergeDialogs:(NSDictionary *)result {
     NSArray *items=[result objectForKey:@"dialogs"] ?: [result objectForKey:@"items"];
     long long snapshot=number([result objectForKey:@"server_ms"]);
-    if(snapshot>0 && snapshot<number([syncMeta objectForKey:@"since_ms"])) items=[NSArray array];
+    BOOL stale=!OCDialogMatches(syncMeta,result) || (snapshot>0 && snapshot<number([syncMeta objectForKey:@"since_ms"]));
+    if(stale) items=[NSArray array];
+    BOOL moreEvents=number([result objectForKey:@"more_events"])!=0;
+    NSMutableSet *snapshotIDs=moreEvents?[NSMutableSet set]:nil;
     if(![items isKindOfClass:[NSArray class]]) return NO;
     NSArray *events=[result objectForKey:@"recovery_events"];
-    if(![items count] && ![events count] && number([syncMeta objectForKey:@"since_ms"])>0) {
+    if(![items count] && ![events count] && (number([syncMeta objectForKey:@"since_ms"])>0 || number([result objectForKey:@"_deferred"]))) {
         if(chat && liveTop>historyAnchor) catchUp=YES;
         return [self advanceDialogs:result];
     }
@@ -13279,6 +13681,7 @@ static UIImage *cardEmblem(NSString *art) {
         id top=[canonical objectForKey:@"top_seq"] ?: [canonical objectForKey:@"max_seq"];
         if(top) [canonical setObject:top forKey:@"top_seq"];
         [byChat setObject:canonical forKey:key];
+        [snapshotIDs addObject:key];
     }
     NSMutableSet *left=nil;
     for(id rawEvent in events) {
@@ -13311,6 +13714,7 @@ static UIImage *cardEmblem(NSString *art) {
             continue;
         }
         if(cid<=0) continue;
+        if(!OCReplayDialogChange(kind,stale,moreEvents,snapshotIDs && [snapshotIDs containsObject:[NSNumber numberWithLongLong:cid]]))continue;
         if(kind==5 || kind==6) {
             // dialogs.get already supplied the new membership snapshot. A later
             // rejoin in this poll must cancel an earlier removal.
@@ -13346,7 +13750,10 @@ static UIImage *cardEmblem(NSString *art) {
     if(!chat && section==0 && !searching) {
         NSArray *visible=[self visibleDialogs:all];
         if(![rows isEqualToArray:visible]) { [rows setArray:visible]; [self reloadTable]; }
-        [self setStatus:OCT(@"已更新 · 仅在前台接收",@"Updated · Foreground only")];
+        if(number([[syncMeta objectForKey:@"dialog_page"] objectForKey:@"stalled"]))
+            [self setStatus:OCT(@"会话分页暂缓",@"List sync paused")];
+        else if([syncMeta objectForKey:@"dialog_page"])[self setStatus:OCT(@"正在同步会话",@"Syncing chats")];
+        else [self setStatus:OCT(@"已更新 · 仅在前台接收",@"Updated · Foreground only")];
     } else {
         [self visibleDialogs:all];
     }
@@ -13357,42 +13764,6 @@ static UIImage *cardEmblem(NSString *art) {
         if(liveTop>historyAnchor) catchUp=YES;
     }
     return YES;
-}
-// Use the first snapshot as the upper watermark. Pages must advance backwards.
-- (NSDictionary *)incrementalDialogs:(Wire *)channel params:(NSDictionary *)params account:(NSString *)key {
-    NSDictionary *first=[channel call:@"dialogs.get" params:params token:key];
-    NSArray *items=[first objectForKey:@"dialogs"] ?: [first objectForKey:@"items"];
-    if(![items isKindOfClass:[NSArray class]]) {
-        if(number([params objectForKey:@"since_ms"])>0 && number([first objectForKey:@"server_ms"])>0 &&
-           !number([first objectForKey:@"has_more"]) && (!items || items==(id)[NSNull null])) {
-            NSMutableDictionary *empty=[NSMutableDictionary dictionaryWithDictionary:first];
-            [empty setObject:[NSArray array] forKey:@"dialogs"];
-            return empty;
-        }
-        return nil;
-    }
-    if(!number([first objectForKey:@"has_more"])) return first;
-    NSMutableArray *all=[NSMutableArray arrayWithArray:items];
-    long long cursor=LLONG_MAX;
-    while([all count]<4000) {
-        long long oldest=number([record([items lastObject]) objectForKey:@"activity_ms"]);
-        if(oldest<=0 || oldest>=cursor) break;
-        cursor=oldest;
-        NSMutableDictionary *p=[NSMutableDictionary dictionaryWithDictionary:params];
-        [p setObject:[NSNumber numberWithLongLong:cursor] forKey:@"before_ms"];
-        NSDictionary *page=[channel call:@"dialogs.get" params:p token:key];
-        items=[page objectForKey:@"dialogs"] ?: [page objectForKey:@"items"];
-        if(![items isKindOfClass:[NSArray class]]) break;
-        [all addObjectsFromArray:items];
-        if(!number([page objectForKey:@"has_more"])) {
-            NSMutableDictionary *result=[NSMutableDictionary dictionaryWithDictionary:first];
-            [result setObject:all forKey:@"dialogs"];
-            [result removeObjectForKey:@"items"];
-            [result removeObjectForKey:@"has_more"];
-            return result;
-        }
-    }
-    return nil;
 }
 - (void)pollWork:(NSArray *)args {
     NSAutoreleasePool *pool=[[NSAutoreleasePool alloc] init];
@@ -13428,10 +13799,10 @@ static UIImage *cardEmblem(NSString *art) {
         @try {
             events=[channel call:@"sync.poll" params:p token:[args objectAtIndex:0]];
         } @catch(NSException *error) {
-            if(![[error reason] isEqual:@"METHOD_NOT_ALLOWED"]) @throw;
+            if(![[error reason] isEqual:@"METHOD_NOT_ALLOWED"] && ![[error reason] isEqual:@"UNKNOWN_METHOD"]) @throw;
         }
         phase=@"dialogs.get";
-        NSDictionary *dialogs=[self incrementalDialogs:channel params:[args objectAtIndex:2] account:[args objectAtIndex:0]];
+        NSDictionary *dialogs=OCDialogSlice(channel,[args objectAtIndex:2],[args objectAtIndex:0],[NSDate timeIntervalSinceReferenceDate]);
         if(!dialogs) [NSException raise:@"OldChat" format:OCT(@"未收到完整会话列表",@"Incomplete chat list")];
         if(!events) {
             result=plistValue([NSDictionary dictionaryWithObjectsAndKeys:dialogs,@"dialogs",
@@ -13444,6 +13815,9 @@ static UIImage *cardEmblem(NSString *art) {
         NSArray *batch=[events objectForKey:@"events"] ?: [NSArray array];
         NSMutableDictionary *delta=[NSMutableDictionary dictionaryWithDictionary:dialogs];
         [delta setObject:batch forKey:@"recovery_events"];
+                // Keep the same since_ms until all personal event pages are
+                // reconciled. This flag is also in the durable replay envelope.
+                if(!reset && number([events objectForKey:@"has_more"]))[delta setObject:[NSNumber numberWithBool:YES] forKey:@"more_events"];
         if(!OCValidCursor(next) || number(next)<saved || ![batch isKindOfClass:[NSArray class]]) [NSException raise:@"OldChat" format:OCT(@"同步响应不完整",@"Incomplete sync")];
         result=plistValue([NSDictionary dictionaryWithObjectsAndKeys:delta,@"dialogs",next,@"pts",nil]);
         NSArray *changes=[dialogs objectForKey:@"dialogs"] ?: [dialogs objectForKey:@"items"];
@@ -13460,6 +13834,15 @@ static UIImage *cardEmblem(NSString *art) {
 - (void)pollDone:(NSArray *)event {
     if(number([event objectAtIndex:2])!=pollEpoch) return;
     if(![token isEqual:[event objectAtIndex:0]]) { polling=NO; return; }
+    id reply=[event objectAtIndex:1];
+    if([reply isEqual:@"UNAUTHORIZED"] || [reply isEqual:OCT(@"服务器返回 401",@"Server returned 401")]){
+        // Keep the poll slot occupied while a foreground send is committing.
+        // Re-check both epoch and token on every deferred delivery.
+        if(busy || transitioningPage || !active){
+            [self performSelector:@selector(pollDone:) withObject:event afterDelay:.5];return;
+        }
+        polling=NO;[self expireCurrentSession];return;
+    }
     // A hidden table can keep a stale decelerating flag. Only defer visible list mutations.
     if(active && !chat && !detailNavigation && section==0 && (transitioningPage || [self tableInteractionPending])) {
         [self performSelector:@selector(pollDone:) withObject:event afterDelay:.25]; return;
@@ -13494,6 +13877,8 @@ static UIImage *cardEmblem(NSString *art) {
     if(pollsCompleted==1 || pollsCompleted%5==0 || recovered) {
         NSString *summary=[NSString stringWithFormat:@"poll=%lu empty=%lu live=%lu after=%lu pending=%d retry=%d db=%d active=%d chat=%d official=%d gap=%lld latest=%u delta=%u",
             (unsigned long)pollsCompleted,(unsigned long)emptyPolls,(unsigned long)liveCount,(unsigned long)automaticHistory,catchUp,historyFailures,merged,active,chat!=nil,(int)number([activeDialog objectForKey:@"is_official"]),chat?MAX(0,liveTop-historyAnchor):0,latestRequests,deltaRequests];
+        NSDictionary *page=record([syncMeta objectForKey:@"dialog_page"]);
+        summary=[summary stringByAppendingFormat:@" paging=%d stalled=%d %@",page!=nil,(int)number([page objectForKey:@"stalled"]),OCNetSummary()];
         [summary writeToFile:[cacheRoot stringByAppendingPathComponent:@"sync-health.txt"] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     }
 }
@@ -13510,10 +13895,19 @@ static UIImage *cardEmblem(NSString *art) {
             contactAlphabetIndex=[*letters retain];
         }
     }
-  [table reloadData];
-  if(chat) [table layoutIfNeeded];
-  if(chat) [self scheduleBubbleSnapshotWarm];
-  }
+    if(chat && [selectedMessages count]){
+        NSMutableSet *valid=[NSMutableSet setWithCapacity:[selectedMessages count]];
+        for(NSNumber *seq in selectedMessages){
+            NSDictionary *row=messageAtSequence(rows,number(seq));
+            if(OCSelectionID(row,number(chat)) && ![self hiddenChatMessage:row])[valid addObject:seq];
+        }
+        [selectedMessages intersectSet:valid];
+        [self updateSelectionControls];
+    }
+    [table reloadData];
+    if(chat) [table layoutIfNeeded];
+    if(chat && !devicePolicy.tier){snapshotWarmChat=0;[self scheduleBubbleSnapshotWarm];}
+}
 - (void)liveTip:(NSArray *)tip {
     if([tip objectAtIndex:0]!=livePresence || !active || !chat || ![chat isEqual:[tip objectAtIndex:1]])return;
     long long seq=number([tip objectAtIndex:2]);
@@ -13535,6 +13929,9 @@ static UIImage *cardEmblem(NSString *art) {
     polling=YES;
     BOOL group=chat && !detailNavigation && !mediaNavigation && !quoteContext && number([activeDialog objectForKey:@"type"])==2;
     int timeout=ocPollSeconds(group,[NSDate timeIntervalSinceReferenceDate]-recentGroupActivity);
+    NSDictionary *checkpoint=record([syncMeta objectForKey:@"dialog_page"]);
+    if(checkpoint && !number([checkpoint objectForKey:@"stalled"]))
+        timeout=number([checkpoint objectForKey:@"base"])?3:11;
     [NSThread detachNewThreadSelector:@selector(pollWork:) toTarget:self withObject:[NSArray arrayWithObjects:token,[[syncMeta copy] autorelease],[self dialogParams],[self historyDBPath],[NSNumber numberWithInt:timeout],pollWire,[NSNumber numberWithUnsignedInteger:pollEpoch],pendingAck,nil]];
 }
 - (void)continueCatchUp {
@@ -13547,6 +13944,13 @@ static UIImage *cardEmblem(NSString *art) {
     if(showingMoments && (feedInitial || feedRequested || feedDirty))[self refreshVisibleFeed];
     if((showingMoments || !detailNavigation) && (chat?padList && padSection==2:section==2))[self checkDiscoverActivity];
     if(voiceHeld || moviePlayer || restoringStartup || transitioningPage || !active || !token || busy || previewPanel || stickerPanel || albumPanel || photoPicker || readingHistory) return;
+    // A child page can block showPage's first refresh. Retry only the
+    // unstarted cache read when the conversation becomes visible again.
+    if(openingReadPending && chat && !detailNavigation && !mediaNavigation && !quoteContext &&
+       !leavingChat && !historyLoaded && login.hidden){
+        [self refresh];
+        if(readingHistory)return;
+    }
     [self observeVisibleRead];
     if(catchUp && chat && !detailNavigation && !mediaNavigation && !loadingOlder && !quoteContext && !leavingChat && ![self tableInteractionPending]) {
         if(liveTop>historyAnchor+RecentChatCount || needsLatestCoverage) [liveBatch removeAllObjects];
@@ -13575,6 +13979,7 @@ static UIImage *cardEmblem(NSString *art) {
         startingAutomaticRequest=NO;
         if(busy) return;
     }
+    if([self fillOpeningIfNeeded])return;
     if([self sendPendingRead]) return;
     if((chat?(padList && padSection<=1):section<=1) && !detailNavigation &&
        [NSDate timeIntervalSinceReferenceDate]>=nextPresenceFetch && ![self tableInteractionPending]){
@@ -13638,7 +14043,7 @@ static UIImage *cardEmblem(NSString *art) {
     avatarLoading=YES;nextAvatarBatch=now+.30;
     [NSThread detachNewThreadSelector:@selector(avatarWork:) toTarget:self withObject:[NSArray arrayWithObjects:token,batch,scope,nil]];
 }
-- (void)applicationWillResignActive:(UIApplication *)app { if(slidingOut && detailNavigation)[self settleOverlay:detailNavigation.view]; [self cancelPendingComment];[self endMessagePress];chatTouchIdentity=nil;chatTouchList=nil;active=NO; [self stopVoicePlayback];[self abortVoice]; [self stopPresence]; touchingScreen=NO; }
+- (void)applicationWillResignActive:(UIApplication *)app { if(conversationTransition)[self finishConversationTransition]; [self cancelPendingComment];[self endMessagePress];chatTouchIdentity=nil;chatTouchList=nil;active=NO; [self stopVoicePlayback];[self abortVoice]; [self stopPresence]; touchingScreen=NO; }
 - (void)applicationDidBecomeActive:(UIApplication *)app {
     BOOL resumed=!active; active=YES;
     if(resumed){
@@ -13647,7 +14052,6 @@ static UIImage *cardEmblem(NSString *art) {
     if(uiReady && token && resumed && !restoringStartup) {
         if(conversationTransition)[self finishConversationTransition];
         if([pendingFIFO count])[self performSelector:@selector(drainPending) withObject:nil afterDelay:.1];
-        if(detailOverlay && transitioningPage)[self settleOverlay:detailNavigation.view];
         if(chat)[self refreshMic];
         readViewportDirty=YES;
         // A temporary interruption must not re-run a search or rebuild an
@@ -13678,8 +14082,6 @@ static UIImage *cardEmblem(NSString *art) {
     [bitmapCache removeAllObjects]; [bitmapOrder removeAllObjects];bitmapBytes=0; [bitmapFailures removeAllObjects];
     [mediaLinks removeAllObjects]; [pictureCache removeAllObjects]; [measureCache removeAllObjects]; [measureBackup removeAllObjects];
     ocClearTextMeasures();
-    // Keep the small persisted row geometry; snapshots are pure derived pixels.
-    [self flushRowGeometry];
     [self clearBubbleSnapshots];
 }
 - (void)persistPendingProfiles {
@@ -13690,13 +14092,12 @@ static UIImage *cardEmblem(NSString *art) {
 - (void)applicationDidEnterBackground:(UIApplication *)app {
     [self persistPendingProfiles];
     ocFlushTextMeasures();
-    [self flushRowGeometry];
     ocFlushEmojiProbe();
     ocFlushScrollTiming();
     [self stopPresence];
 }
 #endif
-- (void)applicationWillTerminate:(UIApplication *)app { [self persistPendingProfiles]; ocFlushTextMeasures(); [self flushRowGeometry]; ocFlushEmojiProbe(); ocFlushScrollTiming(); [self abortVoice]; [self stopPresence]; [timer invalidate]; }
+- (void)applicationWillTerminate:(UIApplication *)app { [self persistPendingProfiles]; ocFlushTextMeasures(); ocFlushEmojiProbe(); ocFlushScrollTiming(); [self abortVoice]; [self stopPresence]; [timer invalidate]; }
 @end
 int main(int argc,char **argv) {
     NSAutoreleasePool *pool=[[NSAutoreleasePool alloc] init];

@@ -1,118 +1,92 @@
-# OldChat iOS2 Client (Beta)
+# OldChat 1.0 for iPhone OS 2 and later
 
-[中文](README.md)
+[简体中文](README.md) · [Download 1.0](https://github.com/ADkatel/oldchat-ios2/releases/tag/v1.0.0) · [Report an issue](https://github.com/ADkatel/oldchat-ios2/issues)
 
-> **Beta**  
-> This project is still under development and hardware verification. Features, protocol compatibility and stability may change. Back up device data before upgrading, and avoid using this client as the only access point for an important account.
+Read a group conversation on an early iPhone, share a photo from an iPhone 4, or browse Moments beside your conversation list on a first-generation iPad. This **unofficial community client** connects to [OldChat](https://oc.mcl0.cn/) using Objective-C and the UIKit controls shipped with these devices. The interface is available in English and Simplified Chinese.
 
-A native iPhone OS 2 OldChat client. Protocol and API references come from the public documentation of the [official OldChat website](https://oc.mcl0.cn/) and OldChat community materials. It is written with UIKit 2 and targets ARMv6 and ARMv7 devices.
+## Choose your download
 
-## Download
+| Example devices | Minimum OS | Package |
+|---|---|---|
+| Original iPhone, iPhone 3G, iPod touch 1st and 2nd generation | iPhone OS 2.0 | [1.0-armv6 IPA](https://github.com/ADkatel/oldchat-ios2/releases/download/v1.0.0/OldChat2-1.0-armv6.ipa) |
+| iPhone 3GS, iPhone 4, first-generation iPad | iPhone OS 3.0 | [1.0-armv7 IPA](https://github.com/ADkatel/oldchat-ios2/releases/download/v1.0.0/OldChat2-1.0-armv7.ipa) |
 
-Current version: `0.5.3-beta`. Both packages use a local test signature (`application-identifier=local.adkatel.oldchat2`) and require a jailbroken device with an appropriate installation method.
+[SHA-256 checksums](https://github.com/ADkatel/oldchat-ios2/releases/download/v1.0.0/SHA256SUMS.txt) · [All releases](https://github.com/ADkatel/oldchat-ios2/releases)
 
-| Architecture | Devices | Minimum OS | Package |
-|---|---|---|---|
-| ARMv6 | iPhone 2G, iPhone 3G, iPod touch 1G, iPod touch 2G | iPhone OS 2.0 | [OldChat2-0.5.3-armv6-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.3-beta/OldChat2-0.5.3-armv6-beta.ipa) |
-| ARMv7 | iPhone 3GS, iPhone 4, iPad 1 | iPhone OS 3.0 | [OldChat2-0.5.3-armv7-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.3-beta/OldChat2-0.5.3-armv7-beta.ipa) |
+**Me → Settings → General → About OldChat** shows `1.0-armv6` or `1.0-armv7`. Installers that show only the numeric build number report `1.0.6` for ARMv6 and `1.0.7` for ARMv7. Both are OldChat 1.0.
 
-Checksums:
+Both IPAs are locally signed and require a jailbroken device with a compatible installation environment. **Choose ARMv7 for the 3GS and iPad.** The table lists deployment targets. Each device still needs a system version it can run. Back up your data before upgrading, then install over the existing app. The bundle identifier remains `local.adkatel.oldchat2`.
 
-- ARMv6 SHA256 `7a04ef47fb9441ca45be972229b6b4e9a8b7c7f9677a9baa3896fc7726b1dadb`
-- ARMv7 SHA256 `691a375803a6ae9a9949ca8963e78aa8c72b046af5f02fcd636d127988f0645e`
-- Or download [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.3-beta/SHA256SUMS.txt).
+- On an ARMv6 device running iPhone OS 2, follow the [appinstall-ios2 guide](https://github.com/ADkatel/appinstall-ios2).
+- For other combinations, use an installer compatible with your device and OS. SDKs and a universal installer are not included.
+- Sign in online the first time. Switch languages under **Me → Settings → 语言 / Language**.
 
-Use the ARMv7 package for both supported phones and iPad. The iPad layout uses a sidebar in landscape and a single pane in portrait.
+## On the devices
 
-Only the **ARMv6 + iPhone OS 2** combination uses appinstall-ios2; other combinations use their device-appropriate installation method.
+| Chats | Contacts | Me |
+|:---:|:---:|:---:|
+| ![Conversation list on iPhone 4](screenshots/iphone-messages.png) | ![Contact index on iPhone 4](screenshots/iphone-contacts.png) | ![Account and settings on iPhone 4](screenshots/iphone-profile.png) |
 
-## Verification status
+![Group chat and quoted replies beside the conversation list on iPad](screenshots/ipad-chat.png)
 
-- Both 0.5.3 packages passed build, deployment-target, package-structure and local application-identity checks. Host tests cover history storage and migration, Moments, uploads, offline outbox and Lua runtime limits.
-- iPhone OS 3.0 is the ARMv7 deployment target. On-device installation, network and UI regression checks remain the user's responsibility.
-- This is still a beta build; see the corresponding GitHub Release for details.
+Captured on an iPhone 4 and a first-generation iPad. Xs replace names, account details and private text. Avatars are unchanged. Controls and available features vary by system version.
 
-## Features
+## Conversations and search
 
-- Native UIKit 2 interface, with no SwiftUI or WebView; portrait phone layout and adaptive iPad panes.
-- Login and keychain-backed session; messages, groups, contacts, friend requests, Moments and the Discover page.
-- Text, quotes, recalls, system messages, images, static stickers, files, voice messages and limited mini-program cards.
-- Local SQLite history cache, paging, foreground synchronisation, incremental watermarks and request deduplication.
-- Themes, settings, cache management and chat export.
+- **Direct and group messages.** The list shows unread counts, presence, pinned chats and muted conversations. Tap a title for details or an avatar for a profile. Hold a message to quote, forward or select several messages. Recall your own messages where the service allows it. Tap a quote to jump to the original.
+- **Photos, voice and files.** Tap the plus button for photos, saved stickers, videos and files. With a microphone connected and the text field empty, hold the microphone to record. Release to send, or slide up and release to cancel. Slide back before releasing to continue. Voice playback and video formats depend on the OS.
+- **Local history.** Open a conversation to see cached messages while newer items sync. When you browse older history, the client reuses continuous local ranges and requests missing pages. Cached messages remain readable offline. An exclamation mark identifies an unsent text you can retry after reconnecting.
+- **Find a message.** Open Search History from chat details. Narrow results by keyword, member, date, photos and videos, links, mini apps or cards. Chat Files and Group Files provide filters, sorting, uploads and downloads.
 
-Beta feature coverage changes between commits. Some entries are display-only; refer to the source and later commits for current coverage.
+## Contacts and groups
 
-## Installation
+Switch between contacts and groups, search by name or drag the alphabetical index. Hold a contact to open a profile, start a chat or change a nickname. Requests brings together friend requests, group invitations and membership applications. Enabling automatic acceptance hides the invitations tab.
 
-Both IPAs use a local test signature (`application-identifier=local.adkatel.oldchat2`):
+Group details include announcements, the group ID, members, your group nickname and invitations. Owners and administrators can manage members, mute users and review join requests according to their permissions. Tap a member to see their profile or available actions. You can share and report both user and group profiles.
 
-- **ARMv6 + iPhone OS 2:** use [appinstall-ios2](https://github.com/ADkatel/appinstall-ios2) for ad-hoc signing and installation.
-- **Other combinations, including ARMv7:** use the jailbreak-compatible signing/installation method available for the device and OS. This repository does not include an ARMv7 installer.
+## Discover
 
-Back up application data before installing. The client connects to the OldChat service using a fixed server address and Noise public key; if the OldChat service changes, the source must be updated and the client rebuilt.
+![Discover and Moments side by side on iPad](screenshots/ipad-moments.png)
 
-## Build
+- **Moments.** Share up to nine pictures with a post and choose who can see it. Open a post to enlarge photos, like, comment or reply. Activity takes you back to the post where someone interacted with you.
+- **Stickers and themes.** Preview, save and submit stickers, or add several photos from your library. Manage themes in My Themes and the store. The appearance depends on the resources provided and the controls supported by the client.
+- **Mini apps.** Search the store, download compatible apps or import a local `.cip` package. Hold an installed item to manage or export it. The embedded Lua runtime implements a subset of the host APIs. Apps that rely on other platform features may fail to launch.
+- **Community.** Find groups to join and browse public cases. Developer and moderation tools depend on account permissions.
 
-The build environment is Linux (verified on Debian) and requires:
+## Me and Settings
 
-- Clang 19;
-- cctools and the `arm-apple-darwin9` toolchain;
-- iPhoneOS 2.0 and iPhoneOS 4.3 SDKs;
-- Python 3;
-- a compatible C standard library and cctools header environment.
+Tap your profile to change your nickname, status line, avatar or cover. Track reports under My Reports. The coins page includes a balance, transactions, daily check-in, scratch cards and titles. Send or open red packets in chats and review who claimed them. Availability depends on the service.
 
-The SDKs and toolchain are not included. `build.sh` looks for the toolchain and SDKs under `~/ios2` by default; the root can also be supplied through `OC_TOOLCHAIN_ROOT`.
+| Where | What you can do |
+|---|---|
+| Settings → Account & Security, Multiple Accounts | Manage blocked users, accept group invitations automatically and switch saved accounts |
+| Settings → Notifications | Set the main switch and separate preferences for direct and group messages |
+| Settings → General | Disable animations or keep the iPad sidebar visible in portrait |
+| General → Manage Storage | Clear history and media separately. Keep selected photo, voice and file caches for 7 days, 30 days or indefinitely |
+| General → Export Chats | Export cached messages as TXT for one conversation or all chats. The export excludes missing history and original attachments |
+| General → About OldChat | Check for stable releases or export diagnostics. Review logs for personal information before sharing |
 
-```text
-bash build.sh ios2     # ARMv6, minimum iPhone OS 2.0
-bash build.sh armv7    # ARMv7, minimum iPhone OS 3.0
-bash build.sh all      # build both packages
+## Compatibility and limits
+
+Phones use portrait layout. iPad uses two panes in landscape and offers one or two panes in portrait. History batches, thumbnails and memory budgets vary by device. Sync runs primarily in the foreground. Once you leave the app, delivery may pause. Some newer emoji appear as text. Older systems may be unable to connect to GitHub to check for updates.
+
+The client includes a fixed service address and public key. A server migration may require an update. In the unusual case that more than 200 conversations have the same millisecond timestamp, pagination may stall. The client keeps its position and retries later. A local cache is only a partial backup.
+
+## Build from source
+
+On Debian, prepare Clang 19, cctools with the `arm-apple-darwin9` prefix, Python 3, zip and the iPhoneOS 2.0 and 4.3 SDKs. By default the build looks for `tools/bin`, `iPhoneOS2.0.sdk` and `iPhoneOS4.3.sdk` under `~/ios2`.
+
+```sh
+export OC_TOOLCHAIN_ROOT="$HOME/ios2"
+bash build.sh all
+python3 verify_package.py ios2 OldChat2.ipa
+python3 verify_package.py armv7 OldChat2-armv7.ipa
 ```
 
-Outputs are `OldChat2.ipa` (ARMv6) and `OldChat2-armv7.ipa` (ARMv7). Set `OC_CHECKS=1` to also build the test programs. `verify_package.py` checks architecture, deployment targets, package structure and signature-allocation space after packaging.
+For one target, run `bash build.sh ios2` or `bash build.sh armv7`. The outputs have space reserved for signing and must be signed before installation. [host_checks.sh](host_checks.sh) exercises history migration, pagination, offline messages, media reuse, version checks and the Lua runtime.
 
-## Repository layout
+## Credits and licensing
 
-```text
-main.m                   main interface and application logic
-*.inc                    feature modules (messages, contacts, settings, Moments, themes, etc.)
-Wire.m /.h               Noise-encrypted transport
-HistoryStore.m /.h       SQLite history cache and paging
-MiniNotes/               Lua mini-program runtime and packing script
-vendor/                  Monocypher, cJSON, Lua 5.4 and their licenses
-Cards/                   interface image assets
-build.sh                 build script
-verify_package.py        IPA structure and architecture validation
-```
+Thanks to the [OldChat team](https://oc.mcl0.cn/), the maintainers of its [API documentation](https://oc.mcl0.cn/api-docs) and the community members who provided device feedback. For newer hardware, see the [iOS 12 branch](https://github.com/ningweb1145/oldchat-ios/tree/ios12). ADkatel maintains this port with AI assistance for parts of the code and documentation.
 
-## Known limitations
-
-- Beta stage: some features, error paths and device combinations remain unverified.
-- Classic iPhone OS 2 applications have no modern background tasks. This client synchronises mainly in the foreground and does not receive messages after the process exits.
-- The server address and public key are fixed in the source. A server migration requires a source update and rebuild.
-- ARMv6 and ARMv7 target different OS/device ranges; no generic ARMv7 installer is included here.
-- Some modern emoji, media scopes and protocol extensions are display-only or limited.
-- Keep a rollback build and a device-data backup before upgrading.
-
-## iOS 12 version (reference)
-
-A separate UIKit branch provides OldChat for iOS 12 on newer legacy devices:
-
-- [OldChat for iOS 12 (UIKit, ios12 branch)](https://github.com/ningweb1145/oldchat-ios/tree/ios12)
-- [Project releases](https://github.com/ningweb1145/oldchat-ios/releases)
-
-This branch was consulted only for a small number of implementation ideas. Protocol and API references for this project come from the public documentation of the [official OldChat website](https://oc.mcl0.cn/) and OldChat community materials.
-
-## Contribution and thanks
-
-The primary contribution to this project comes from the **OldChat community** and the **[official OldChat website](https://oc.mcl0.cn/)**. The OldChat service, protocol, public API documentation and long-term community usage and feedback underpin this client. Thanks to the OldChat community and to the developers, maintainers and participants of the official website.
-
-This is an unofficial port and does not represent the OldChat website or community. Other public clients or branches were consulted only for minor implementation ideas.
-
-## License
-
-- This project is released under the MIT License; see [LICENSE](LICENSE). Original copyright notices and third-party licenses are retained.
-- Third-party licenses: `vendor/LICENCE.md`, `vendor/LICENSE` and `vendor/lua54/`
-- API documentation: <https://oc.mcl0.cn/api-docs>
-
-iOS 2 port and maintenance: ADkatel. Portions of the code and documentation were produced with AI assistance.
+[MIT license](LICENSE) · [Monocypher](vendor/LICENCE.md) · [cJSON](vendor/LICENSE) · [Lua 5.4](vendor/lua54/)

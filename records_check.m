@@ -10,6 +10,45 @@
 int main(void){
     NSAutoreleasePool *pool=[[NSAutoreleasePool alloc] init];
     {
+        NSMutableSet *ids=[NSMutableSet setWithCapacity:20];
+        NSMutableDictionary *row=[NSMutableDictionary dictionaryWithObjectsAndKeys:@"7",@"chat_id",@"4294967297",@"seq",@"1",@"type",nil];
+        assert(OCToggleMessage(ids,row,7,NO) && [ids count]==1);
+        [row setObject:[NSNumber numberWithInt:1] forKey:@"seq"];
+        assert(OCToggleMessage(ids,row,7,NO) && [ids count]==2);
+        [row setObject:[NSNumber numberWithLongLong:4294967297LL] forKey:@"seq"];
+        assert(OCToggleMessage(ids,row,7,NO) && [ids count]==1);
+        assert([ids containsObject:[NSNumber numberWithInt:1]]);
+        assert(!OCToggleMessage(ids,row,8,NO) && !OCToggleMessage(ids,row,7,YES));
+        [row setObject:@"1" forKey:@"deleted"];assert(!OCToggleMessage(ids,row,7,NO));
+        [row removeObjectForKey:@"deleted"];
+        [row setObject:@"6" forKey:@"type"];assert(!OCToggleMessage(ids,row,7,NO));
+        [row setObject:@"1" forKey:@"type"];
+        [row setObject:@"0" forKey:@"seq"];assert(!OCToggleMessage(ids,row,7,NO));
+        [row setObject:@"2" forKey:@"seq"];
+        [row setObject:@"1" forKey:@"local_removed"];assert(!OCToggleMessage(ids,row,7,NO));
+        [row removeObjectForKey:@"local_removed"];
+        for(int i=2;i<=21;i++){
+            [row setObject:[NSNumber numberWithInt:i] forKey:@"seq"];
+            assert(!!OCToggleMessage(ids,row,7,NO)==(i<=20));
+        }
+        assert([ids count]==20 && !OCToggleMessage(ids,nil,7,NO));
+        puts("PASS multi-select 1 -> 2 -> 1, 64-bit IDs, hidden/recall, limit and chat isolation");
+    }
+    {
+        for(int n=0;n<12;n++){
+            BOOL landscape=n%2==0;
+            double w=landscape?1024:768,h=landscape?748:1004;
+            BOOL split=OCUsesDetailPane(YES,YES,w,h);
+            assert(split==landscape && !OCUsesDetailPane(NO,YES,w,h) && !OCUsesDetailPane(YES,NO,w,h));
+            OCDetailFrame f=OCDetailFrames(w,h,split);
+            assert(f.left==(split?321:0) && f.left+f.width==w);
+            assert(OCMasterWidth(split,w)==(split?320:768));
+        }
+        assert(!OCServiceInline(YES,NO,NO,2,4) && !OCServiceInline(YES,NO,NO,15,6));
+        assert(OCServiceInline(NO,NO,NO,4,3) && !OCServiceInline(NO,NO,YES,4,3));
+        puts("PASS split viewport, full-width portrait master and theme subtitle policy");
+    }
+    {
         long long last=0;
         assert(OCNextStamp(&last,81,NO)==81);
         for(int j=0;j<10000;j++)assert(OCNextStamp(&last,82,YES)==-1);
@@ -31,6 +70,11 @@ int main(void){
              @"out-9-00041-data",@"out-9-00-thumbnail",@"out-9--9-voiceData",@"out-9-2147483648-data",nil])
             assert(!OCOrphanName(name,@"out-9-",live));
         assert(!OCOrphanName(@"out-9-41-source",@"out-9-",nil));
+        NSDictionary *wide=@{@"uid":@9,@"chat_id":@8,@"random_id":@281474976710655LL};
+        NSSet *mixed=OCLivePartIDs([saved arrayByAddingObject:wide],9);
+        assert(mixed && !OCOrphanName(@"out-9-r281474976710655-data",@"out-9-",mixed));
+        assert(!OCOrphanName(@"out-9-r42-data",@"out-9-",mixed));
+        assert(OCOrphanName(@"out-9-r281474976710655-data",@"out-9-",live));
         for(NSString *key in OCPartKeys())assert(OCOrphanName([@"out-9-41-" stringByAppendingString:key],@"out-9-",live));
         char tmp[]="/tmp/oc-out-XXXXXX";int fd=mkstemp(tmp);assert(fd>=0);close(fd);
         NSString *path=[NSString stringWithUTF8String:tmp],*alias=[path stringByAppendingString:@".link"];
@@ -200,6 +244,17 @@ int main(void){
     assert(OCDetailFrames(1024,748,YES).width==703);
     assert(OCDetailFrames(1024,748,YES).left==321);
     assert(OCDetailFrames(1024,748,NO).left==0);
+    OCPadKeepPortraitSidebar=YES;
+    assert(OCSplitPad(YES,768,1004));
+    assert(OCUsesDetailPane(YES,YES,768,1004));
+    OCDetailFrame portraitSplit=OCDetailFrames(768,1004,YES);
+    assert(portraitSplit.left==321 && portraitSplit.width==447);
+    OCMainLayout portraitChat=OCMainFrames(768,1004,YES,YES,NO,264,34);
+    assert(portraitChat.left==321 && portraitChat.width==447);
+    OCMainLayout portraitList=OCMainFrames(768,1004,YES,NO,YES,0,0);
+    assert(portraitList.left==0 && portraitList.width==320);
+    OCPadKeepPortraitSidebar=NO;
+    assert(!OCSplitPad(YES,768,1004));
     int panes[]={320,703,768,1024,703,768};
     for(unsigned i=0;i<sizeof(panes)/sizeof(*panes);i++){
         int w=panes[i], x=OCPanelInset(w,320);
@@ -211,9 +266,7 @@ int main(void){
             assert(OCAlignedRight(inside,94)+8+94<=inside);
         }
     }
-    assert(OCRefreshOnOpen(NO,YES,0) && OCRefreshOnOpen(YES,NO,1));
-    assert(!OCRefreshOnOpen(YES,YES,7.99) && OCRefreshOnOpen(YES,YES,8));
-    assert(OCRefreshOnOpen(YES,YES,-1));
+    assert(OCRefreshOnOpen(NO) && !OCRefreshOnOpen(YES));
     assert(!OCFeedPull(40,100,400,0,0) && OCFeedPull(48,100,400,0,0));
     assert(!OCFeedPull(449,800,400,0,10) && OCFeedPull(458,800,400,0,10));
     assert(OCFeedPull(-58,800,400,10,0) && !OCFeedPull(-50,800,400,10,0));

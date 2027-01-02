@@ -28,10 +28,20 @@ cp Icon.png "$app/"
 for image in Cards/*.png; do
     if [ "$image" != Cards/Menu-pioneers.png ]; then cp "$image" "$app/"; fi
 done
-python3 - "$app/Info.plist" "$minimum" "$target" <<'PY'
+python3 - "$app/Info.plist" "$minimum" "$target" "$arch" <<'PY'
 import plistlib,sys
 with open('Info.plist','rb') as f: meta=plistlib.load(f)
 meta['MinimumOSVersion']=sys.argv[2]
+# The release line stays numeric for update comparisons. Reserve the final
+# build digit for the target ABI, including on subsequent patch releases.
+release=meta['CFBundleVersion']
+major,minor,patch=map(int,release.split('.'))
+arch=sys.argv[4]
+assert arch in ('armv6','armv7') and 0<=patch<=9
+short=release if patch else f'{major}.{minor}'
+meta['CFBundleShortVersionString']=short
+meta['CFBundleVersion']=f'{major}.{minor}.{patch*10+int(arch[-1])}'
+meta['OCDisplayVersion']=short+'-'+arch
 if int(sys.argv[3])>=300:
     # One adaptive tablet UI. Phones keep the original portrait boot path.
     meta['UIDeviceFamily']=[1,2]

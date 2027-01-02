@@ -1,6 +1,7 @@
 // Service pages use the existing navigation stack, search bar, avatar pipeline and RPC codec.
 // Route names are local. Only the methods assigned below can be submitted.
 #include "Scratch.inc"
+#include "OCScratchStatus.h"
 @protocol ServiceHost
 - (void)addContact;
 - (void)showPlazaFavorites:(UIView *)container;
@@ -45,11 +46,7 @@ static NSString *firstText(NSDictionary *item, NSString *keys) {
     return nil;
 }
 static NSInteger availableTickets(NSDictionary *status) {
-    NSString *left=firstText(status,@"remaining remaining_count remaining_times scratch_remaining left");
-    NSString *flag=plainValue([status objectForKey:@"can_play"]);
-    if([left integerValue]>0)return [left integerValue];
-    if([flag boolValue])return 1;
-    return (flag || (left && [left integerValue]==0))?0:-2;
+    return ocCoinStatusAvailableTickets(status);
 }
 static NSString *serviceDate(id value) {
     long long seconds=number(value);
@@ -127,26 +124,23 @@ static int readPalette(void *ctx,const char *name,const unsigned char *data,size
     cJSON_Delete(root);
     return [colors count]>0;
 }
-static id themePalette(Wire *wire,NSDictionary *reply,NSNumber *ident,NSString *ticket){
+static id themePalette(Wire *wire,NSDictionary *reply,NSNumber *ident,NSString *ticket,NSNumber *account){
     NSDictionary *item=record([reply objectForKey:@"item"]) ?: reply;
     NSString *ref=field(item,@"zip_ref"),*sha=[firstText(item,@"sha256 zip_sha256") lowercaseString];
     if(number([item objectForKey:@"id"]) && number([item objectForKey:@"id"])!=number(ident))return OCT(@"主题编号不一致",@"Theme ID mismatch");
     if(number([item objectForKey:@"zip_size"])>2097152)return OCT(@"本机仅支持 2 MB 以内的主题包",@"Theme limit is 2 MB");
     if([sha length]!=64)return OCT(@"缺少有效的主题校验信息",@"Missing verification data");
-    NSString *backup=nil;
+    NSData *data=nil;
+    long long expected=number([item objectForKey:@"zip_size"]);
     if([ref hasPrefix:@"ocmedia://pub/"]){
         long long mid=mediaID(item,@"unused",@"zip_ref");
-        if(mid<=0)return OCT(@"无效的主题包地址",@"Invalid theme URL");
-        NSDictionary *spec=[NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithLongLong:mid],@"media_id",@"orig",@"kind",nil];
-        id links=[wire call:@"media.getUrls" params:[NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithInt:0],@"chat_id",[NSArray arrayWithObject:spec],@"items",nil] token:ticket];
-        id list=[record(links) objectForKey:@"urls"];
-        NSDictionary *entry=[list isKindOfClass:[NSArray class]]?record([list lastObject]):nil;
-        ref=field(entry,@"url");backup=field(entry,@"fallback_url");
+        if(mid<=0 || number(account)<=0)return OCT(@"无效的主题包地址",@"Invalid theme URL");
+        data=OCArchiveBytes(wire,miniFolder(account),mid,sha,expected,ticket);
+    }else if(ref){
+        data=[[[[CIPTransfer alloc] init] autorelease] get:ref];
+        if(data && !OCArchiveValid(data,sha,expected))return OCT(@"主题包校验失败",@"Theme verification failed");
     }
-    NSData *data=[[[[CIPTransfer alloc] init] autorelease] get:ref];
-    if(!data && backup)data=[[[[CIPTransfer alloc] init] autorelease] get:backup];
-    if(!data)return OCT(@"无法下载主题包",@"Cannot download theme");
-    if(![miniHash(data) isEqual:sha])return OCT(@"主题包校验失败",@"Theme verification failed");
+    if(!data)return OCT(@"无法下载或校验主题包",@"Cannot download or verify theme");
     NSMutableDictionary *palette=[NSMutableDictionary dictionary];
     if(!readThemeJSON([data bytes],[data length],palette,readPalette) || ![palette count])return OCT(@"此主题不包含本机支持的配色",@"No supported colors");
     return palette;
@@ -684,7 +678,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
 - (void)fileSaved:(NSString *)name {
     if(!fileIndex)return;
     for(NSMutableDictionary *entry in [fileIndex allValues]) {
-        if([cachedAttachmentName(number(miniAccount),number([entry objectForKey:@"media_id"]),field(entry,@"filename")) isEqual:name])
+        if([name hasPrefix:attachmentPrefix(number(miniAccount),number([entry objectForKey:@"media_id"]))])
             [entry setObject:[NSNumber numberWithBool:YES] forKey:@"saved"];
     }
     [self showFiles];[tableView reloadData];
@@ -714,6 +708,16 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
     if(!more)[fileIndex removeAllObjects];
     long long oldest=LLONG_MAX;
     NSString *dir=[OCDataRoot() stringByAppendingPathComponent:@"Documents"];
+    // Index the directory once per page, never once per row.
+    NSMutableSet *savedIDs=[NSMutableSet set];
+    NSString *prefix=[NSString stringWithFormat:@"media-%lld-",number(miniAccount)];
+    for(NSString *candidate in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:NULL]){
+        if(![candidate hasPrefix:prefix])continue;
+        long long mid=number([candidate substringFromIndex:[prefix length]]);
+        if(mid>0 && [candidate hasPrefix:attachmentPrefix(number(miniAccount),mid)] &&
+           regularAttachment([dir stringByAppendingPathComponent:candidate]))
+            [savedIDs addObject:[NSNumber numberWithLongLong:mid]];
+    }
     for(id raw in items){
         if(!record(raw))continue;
         long long seq=number([raw objectForKey:@"seq"] ?: [raw objectForKey:@"message_id"]);
@@ -734,8 +738,7 @@ static NSInteger requestKind(NSInteger index,NSInteger count){
         [file setObject:name forKey:@"filename"];
         int cat=attachmentCategory(name,field(raw,@"mime"));
         [file setObject:[NSNumber numberWithInt:cat] forKey:@"category"];
-        NSString *path=[dir stringByAppendingPathComponent:cachedAttachmentName(number(miniAccount),mid,name)];
-        [file setObject:[NSNumber numberWithBool:[[NSFileManager defaultManager] fileExistsAtPath:path]] forKey:@"saved"];
+        [file setObject:[NSNumber numberWithBool:[savedIDs containsObject:[NSNumber numberWithLongLong:mid]]] forKey:@"saved"];
         [fileIndex setObject:file forKey:[NSString stringWithFormat:@"%lld:%lld",seq,mid]];
     }
     filesMore=oldest!=LLONG_MAX && (!before || oldest<number(before)) && ([result objectForKey:@"has_more"]?number([result objectForKey:@"has_more"]):[items count]>=20);
@@ -1331,7 +1334,7 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
             }
         } else result=[serviceWire call:method params:params token:ticket];
         if(record(result) && [result objectForKey:@"ok"] && !number([result objectForKey:@"ok"])) result=field(result,@"error") ?: OCT(@"服务器未确认操作",@"Server did not confirm");
-        if([method isEqual:@"theme.download"] && record(result))result=themePalette(serviceWire,result,[params objectForKey:@"theme_id"],ticket);
+        if([method isEqual:@"theme.download"] && record(result))result=themePalette(serviceWire,result,[params objectForKey:@"theme_id"],ticket,miniAccount);
         if([method isEqual:@"miniapp.download"] && record(result)) {
             NSMutableDictionary *item=[NSMutableDictionary dictionaryWithDictionary:miniInfo];
             NSDictionary *response=record([result objectForKey:@"item"]) ?: result;
@@ -1606,7 +1609,9 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
     if([data objectForKey:@"notice"])return 83;
     if([data objectForKey:@"editor"]) return 66;
     if([data objectForKey:@"emphasis"]) return 83;
-    if(!field(entry,@"next") && [detail length] && [detail length]<=11 && [field(entry,@"name") length]<7) return 46;
+    if([route isEqual:@"myThemes"])return 60;
+    if(OCServiceInline(NO,field(entry,@"next")!=nil,[data objectForKey:@"_avatar"]!=nil,
+                       [readableEmoji(field(entry,@"name")) length],[detail length]))return 46;
     if(field(entry,@"next")) return detail || [[entry objectForKey:@"data"] objectForKey:@"_avatar"]?60:46;
     if(!detail) return 46;
     CGFloat width=OCServiceLineWidth(table.bounds.size.width,table.style==UITableViewStyleGrouped,NO,[data objectForKey:@"_avatar"]!=nil);
@@ -1653,16 +1658,18 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
     NSDictionary *entry=model;
     BOOL miniRow=[field(entry,@"next") isEqual:@"miniInstalled"] || [field(entry,@"next") isEqual:@"app"] || ([route isEqual:@"apps"] && [props objectForKey:@"_avatar"]);
     BOOL link=field(entry,@"next")!=nil;
+    BOOL theme=[route isEqual:@"myThemes"];
     NSNumber *avatar=[[entry objectForKey:@"data"] objectForKey:@"_avatar"];
     UILabel *name=(UILabel *)[cell.contentView viewWithTag:601], *line=(UILabel *)[cell.contentView viewWithTag:602];
     name.text=readableEmoji(field(entry,@"name")); line.text=field(entry,@"display") ?: readableEmoji(field(entry,@"detail"));
     BOOL grouped=table.style==UITableViewStyleGrouped;
     CGFloat extra=OCRowExtra(table.bounds.size.width,grouped);
-    CGFloat x=avatar?59:11,w=OCServiceLineWidth(table.bounds.size.width,grouped,link,avatar!=nil);
+    CGFloat x=avatar?59:11,w=OCServiceLineWidth(table.bounds.size.width,grouped,link || theme,avatar!=nil);
     [cell setNeedsLayout];
     name.frame=CGRectMake(x,line.text?6:(avatar?16:10),w,24);
     line.frame=CGRectMake(x,31,w,MAX(20,[self tableView:table heightForRowAtIndexPath:path]-35));
-    line.numberOfLines=link?1:0; line.lineBreakMode=link?UILineBreakModeTailTruncation:UILineBreakModeCharacterWrap;
+    line.numberOfLines=(link || theme)?1:0;
+    line.lineBreakMode=(link || theme)?UILineBreakModeTailTruncation:UILineBreakModeCharacterWrap;
     BOOL emphasis=[props objectForKey:@"emphasis"]!=nil;
     name.font=[UIFont boldSystemFontOfSize:emphasis?23:16];
     name.textAlignment=line.textAlignment=emphasis?UITextAlignmentCenter:UITextAlignmentLeft;
@@ -1672,7 +1679,8 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
         line.frame=CGRectMake(x,30,w,44);
         line.numberOfLines=2;line.lineBreakMode=UILineBreakModeTailTruncation;
     }else if(emphasis) { name.frame=CGRectMake(9,10,276+extra,33); line.frame=CGRectMake(9,45,276+extra,25); }
-    else if(!link && line.text && [line.text length]<=11 && [name.text length]<7) {
+    else if(OCServiceInline(theme,link,avatar!=nil,[name.text length],[line.text length])) {
+        line.numberOfLines=1;line.lineBreakMode=UILineBreakModeTailTruncation;
         name.frame=CGRectMake(11,10,105,24);
         line.frame=CGRectMake(118,10,162+extra,24); line.textAlignment=UITextAlignmentRight;
     }
@@ -1687,7 +1695,8 @@ static BOOL reviewsGroup(NSDictionary *info,NSDictionary *dialog,long long accou
         [cell.contentView viewWithTag:306].hidden=YES;
     }
     fallback.hidden=!miniRow || (miniRow && [(UIImageView *)[cell.contentView viewWithTag:212] image]!=nil);
-    cell.accessoryType=link?UITableViewCellAccessoryDisclosureIndicator:UITableViewCellAccessoryNone;
+    cell.accessoryType=link?UITableViewCellAccessoryDisclosureIndicator:
+                       (theme?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone);
     cell.selectionStyle=tapStyle(link);
     return cell;
 }

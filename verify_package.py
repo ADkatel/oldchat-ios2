@@ -62,6 +62,12 @@ def check(profile, path, *, require_identity=False):
         meta = plistlib.loads(info)
         require(meta.get("CFBundleIdentifier") == "local.adkatel.oldchat2", "bundle ID")
         require(meta.get("MinimumOSVersion") == minimum, "plist deployment target")
+        if version(meta["CFBundleVersion"]) >= version("1.0.0"):
+            short = meta["CFBundleShortVersionString"]
+            abi = "armv6" if subtype == 6 else "armv7"
+            require(meta.get("OCDisplayVersion") == short + "-" + abi, "display version")
+            major, minor, patch = (list(map(int, short.split("."))) + [0])[:3]
+            require(meta["CFBundleVersion"] == f"{major}.{minor}.{patch * 10 + int(abi[-1])}", "build version")
         family = meta.get("UIDeviceFamily", [1])
         require(family in ([1], [1, 2]), "unknown device families")
         if subtype == 6:

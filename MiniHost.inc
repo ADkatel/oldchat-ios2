@@ -69,6 +69,7 @@ static BOOL miniLoad(Mini *vm,NSData *package,NSString *key,NSString **entry) {
     [req setHTTPShouldHandleCookies:NO];
     buffer=[NSMutableData data];
     NSURLConnection *c=[[NSURLConnection alloc] initWithRequest:req delegate:self]; if(!c)return nil;
+    OCNetAdd(OCNetStoreGET,1);
     NSDate *end=[NSDate dateWithTimeIntervalSinceNow:24];
     while(!ended && [end timeIntervalSinceNow]>0)
         [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:.15]];
@@ -111,6 +112,7 @@ static id importMini(NSString *path,NSNumber *account) {
     if(prev && ![field(prev,@"sha256") isEqual:digest])return OCT(@"本地编号冲突",@"Local ID conflict");
     return saveMini([NSDictionary dictionaryWithObjectsAndKeys:ident,@"id",ctx.identifier,@"app_id",ctx.name,@"name",ctx.version,@"version",digest,@"sha256",data,@"data",nil],account);
 }
+#import "OCArchiveMedia.h"
 static id miniDownload(Wire *wire,NSDictionary *info,NSNumber *account,NSNumber *identifier,NSString *token) {
     NSDictionary *item=record([info objectForKey:@"item"]) ?: info;
     NSString *key=field(item,@"app_id"), *digest=[firstText(item,@"pkg_sha256 sha256") lowercaseString], *ref=field(item,@"pkg_ref");
@@ -122,14 +124,27 @@ static id miniDownload(Wire *wire,NSDictionary *info,NSNumber *account,NSNumber 
     NSString *path=miniPackage(account,identifier);
     NSDictionary *existing=[NSDictionary dictionaryWithContentsOfFile:path];
     if(existing && ![field(existing,@"app_id") isEqual:key])return OCT(@"小程序标识不一致",@"App ID mismatch");
-    if([[existing objectForKey:@"data"] isKindOfClass:[NSData class]] && [field(existing,@"sha256") isEqual:digest] && [field(existing,@"app_id") isEqual:key] && [miniHash([existing objectForKey:@"data"]) isEqual:digest]) return existing;
     NSString *address=ref,*backup=nil;
-    long long mid=mediaID(item,@"pkg_media_id",@"pkg_ref");
-    NSString *cachedPath=mid>0?[miniFolder(account) stringByAppendingPathComponent:[NSString stringWithFormat:@"media-%lld-orig.cip",mid]]:nil;
-    NSData *data=cachedPath?[NSData dataWithContentsOfFile:cachedPath]:nil;
-    if(data && ([data length]>2097152 || (digest && ![digest isEqual:miniHash(data)])))data=nil;
-    if(!data && [ref hasPrefix:@"ocmedia://pub/"]) {
-        if(mid<=0 || mid!=mediaID(item,@"unused",@"pkg_ref"))return OCT(@"无效的小程序包编号",@"Invalid package ID");
+    long long mid=mediaID(item,@"pkg_media_id",@"pkg_ref"), expected=number([item objectForKey:@"pkg_size"]);
+    BOOL publicPackage=[ref hasPrefix:@"ocmedia://pub/"];
+    if(publicPackage && (mid<=0 || mid!=mediaID(item,@"unused",@"pkg_ref")))return OCT(@"无效的小程序包编号",@"Invalid package ID");
+    NSString *localDigest=digest;
+    if(![digest length] && publicPackage && mid==number([existing objectForKey:@"pkg_media_id"]))
+        localDigest=field(existing,@"sha256");
+    if([[existing objectForKey:@"data"] isKindOfClass:[NSData class]] && [field(existing,@"sha256") isEqual:localDigest] &&
+       OCArchiveValid([existing objectForKey:@"data"],localDigest,expected))return existing;
+    NSString *cachedPath=mid>0?OCArchivePath(miniFolder(account),mid):nil;
+    NSData *data=nil;
+    if(publicPackage && [digest length]==64){
+        data=OCArchiveBytes(wire,miniFolder(account),mid,digest,expected,token);
+        if(!data)return OCT(@"无法获取已校验的安装包",@"Could not verify package");
+    }else if(cachedPath){
+        struct stat st;
+        if(!lstat([cachedPath fileSystemRepresentation],&st) && S_ISREG(st.st_mode) &&
+           st.st_size>0 && st.st_size<=2097152)data=[NSData dataWithContentsOfFile:cachedPath];
+        if(data && [digest length] && !OCArchiveValid(data,digest,expected))data=nil;
+    }
+    if(!data && publicPackage) {
         NSDictionary *spec=[NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithLongLong:mid],@"media_id",@"orig",@"kind",nil];
         NSDictionary *links=[wire call:@"media.getUrls" params:[NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithInt:0],@"chat_id",[NSArray arrayWithObject:spec],@"items",nil] token:token];
         NSDictionary *link=record([[links objectForKey:@"urls"] lastObject]);
@@ -157,7 +172,7 @@ static id miniDownload(Wire *wire,NSDictionary *info,NSNumber *account,NSNumber 
         }
         return miniUnsupported;
     }
-    NSDictionary *package=[NSDictionary dictionaryWithObjectsAndKeys:data,@"data",digest,@"sha256",key,@"app_id",identifier,@"id",field(item,@"name") ?: key,@"name",plainValue([item objectForKey:@"version"]) ?: @"",@"version",[NSNumber numberWithLongLong:applicationIcon(item)],@"icon_media_id",nil];
+    NSDictionary *package=[NSDictionary dictionaryWithObjectsAndKeys:data,@"data",digest,@"sha256",[NSNumber numberWithLongLong:publicPackage?mid:0],@"pkg_media_id",key,@"app_id",identifier,@"id",field(item,@"name") ?: key,@"name",plainValue([item objectForKey:@"version"]) ?: @"",@"version",[NSNumber numberWithLongLong:applicationIcon(item)],@"icon_media_id",nil];
     id saved=saveMini(package,account);
     if(record(saved) && cachedPath)unlink([cachedPath fileSystemRepresentation]);
     return saved;

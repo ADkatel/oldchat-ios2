@@ -24,6 +24,7 @@ static UILabel *packetLabel(UIView *box,CGRect r,NSString *text,CGFloat font,UIC
     detailNavigation.navigationBar.tintColor=ticketTint;
     detailPage.pageAction=[[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(readPacket)] autorelease];
     listHint(detailPage.tableView,OCT(@"正在查看红包…",@"Loading red packet…"));
+    if(tabletLayout)[self commitConversationTransition];
     [self readPacket];
 }
 - (void)renderPacket:(NSDictionary *)packet {

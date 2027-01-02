@@ -21,7 +21,10 @@ static void voiceAppend(OCVoice *v,const unsigned char *src,UInt32 length) {
         memcpy(v->samples+44+v->bytes,src,n);
         v->bytes+=n;src+=n;length-=n;
         if(v->bytes==VoiceLimit){
-            if(!v->spare){v->failed=YES;return;}
+            // Holding cancel can occupy both minutes. Freeze at the exact
+            // boundary without overwriting either clip. When the finger
+            // returns, voiceDrain releases the first and supplies a spare.
+            if(!v->spare)return;
             v->complete=v->samples;v->samples=v->spare;v->spare=NULL;v->bytes=0;
         }
     }
@@ -100,6 +103,7 @@ static NSData *voiceDrain(OCVoice *v,BOOL hold,int *seconds,BOOL *failed){
         unsigned char *spare=malloc(VoiceLimit+44);
         pthread_mutex_lock(&v->lock);
         v->spare=spare;
+        if(!spare)v->failed=YES;
         pthread_mutex_unlock(&v->lock);
     }
     return part?voiceWav(part,VoiceLimit):nil;

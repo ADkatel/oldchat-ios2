@@ -1,5 +1,7 @@
 #include <limits.h>
 #import "HistoryStore.h"
+#import "OCMessagePolicy.h"
+#include <string.h>
 #import "OCPlatform.h"
 #define OCT(c,e) (OCStoredEnglish()?(e):(c))
 #include <sys/stat.h>
@@ -30,13 +32,13 @@ static BOOL coverageHasIDColumn(sqlite3 *db) {
     sqlite3_finalize(stmt);
     return found;
 }
-// Walk older server-confirmed intervals. Anchored before-pages connect through their
-// anchor; latest pages and after-pages may also connect when their last_seq is exactly
+// Walk older server-confirmed intervals. Before-pages stop at the last
+// returned sequence. Latest pages and after-pages may also connect when their last_seq is exactly
 // one below the current lower bound (adjacent chunks produced by sequential pages).
 static long long chainLower(sqlite3 *db,long long chat,long long lower,NSString **error) {
     // Ordered inclusive ranges. A before page excludes its anchor. Once
     // an interval misses the chain, every remaining interval misses it too.
-    const char *sql="SELECT CASE WHEN direction='after' THEN anchor ELSE first_seq END AS lo, CASE WHEN direction='before' AND anchor>0 THEN anchor-1 ELSE last_seq END AS hi FROM coverage WHERE chat_id=? AND first_seq>0 AND direction IN ('before','after') ORDER BY hi DESC,lo ASC";
+    const char *sql="SELECT CASE WHEN direction='after' THEN anchor ELSE first_seq END AS lo, last_seq AS hi FROM coverage WHERE chat_id=? AND first_seq>0 AND direction IN ('before','after') ORDER BY hi DESC,lo ASC";
     sqlite3_stmt *stmt=NULL;
     if(sqlite3_prepare_v2(db,sql,-1,&stmt,NULL)!=SQLITE_OK) goto fail;
     sqlite3_bind_int64(stmt,1,chat);
@@ -47,6 +49,17 @@ static long long chainLower(sqlite3 *db,long long chat,long long lower,NSString 
         if(lo<lower) lower=lo;
     }
     if(rc!=SQLITE_DONE && rc!=SQLITE_ROW) goto fail;
+    sqlite3_finalize(stmt); stmt=NULL;
+    // A newer, explicitly complete head snapshot supersedes older coverage.
+    // Keep the payloads and tombstones: a visibility change is not a deletion.
+    if(sqlite3_prepare_v2(db,"SELECT first_seq,has_more FROM coverage WHERE chat_id=? AND direction='before' AND anchor=0 AND first_seq>0 ORDER BY id DESC LIMIT 1",-1,&stmt,NULL)!=SQLITE_OK)goto fail;
+    sqlite3_bind_int64(stmt,1,chat);
+    rc=sqlite3_step(stmt);
+    if(rc==SQLITE_ROW && sqlite3_column_type(stmt,1)!=SQLITE_NULL && !sqlite3_column_int(stmt,1)){
+        long long floorSeq=sqlite3_column_int64(stmt,0);
+        if(floorSeq>lower)lower=floorSeq;
+    }
+    if(rc!=SQLITE_ROW && rc!=SQLITE_DONE)goto fail;
     sqlite3_finalize(stmt);
     return lower;
 fail:
@@ -61,6 +74,67 @@ static long long numberFromRow(NSDictionary *row) {
 static NSInteger historyOrder(id left,id right,void *context){
     long long a=numberFromRow(left),b=numberFromRow(right);
     return a==b?NSOrderedSame:(a<b?NSOrderedAscending:NSOrderedDescending);
+}
+// Compare under the same BEGIN IMMEDIATE as the write. A byte-identical
+// replay needs neither plist decoding nor another SQLite replacement.
+static int checkReplay(sqlite3_stmt *lookup,long long chat,NSNumber *key,NSData *data,
+                       NSDictionary *incoming,NSMutableDictionary *preserved) {
+    sqlite3_reset(lookup);
+    sqlite3_bind_int64(lookup,1,chat);
+    sqlite3_bind_int64(lookup,2,[key longLongValue]);
+    int rc=sqlite3_step(lookup);
+    if(rc==SQLITE_DONE)return 0;
+    if(rc!=SQLITE_ROW)return -1;
+    const void *bytes=sqlite3_column_blob(lookup,0);
+    int size=sqlite3_column_bytes(lookup,0);
+    if(!bytes || size<=0)return 0;
+    if((NSUInteger)size==[data length] && memcmp(bytes,[data bytes],size)==0)return 1;
+    NSData *prior=[NSData dataWithBytes:bytes length:size];
+    id old=[NSPropertyListSerialization propertyListFromData:prior mutabilityOption:NSPropertyListImmutable format:NULL errorDescription:NULL];
+    if(![old isKindOfClass:[NSDictionary class]] || numberFromRow(old)!=[key longLongValue] ||
+       !OCKeepStoredMessage(old,incoming))return 0;
+    [preserved setObject:old forKey:key];
+    return 1;
+}
+// Existing v3 databases can have after pages whose last_seq is just the
+// maximum seen. Repair only their proofs once, without deleting any bodies.
+static BOOL repairAfterProofs(sqlite3 *db,NSString **error){
+    sqlite3_stmt *stmt=NULL;
+    if(sqlite3_prepare_v2(db,"SELECT value FROM sync_meta WHERE name='after_prefix_v1'",-1,&stmt,NULL)!=SQLITE_OK)return NO;
+    int rc=sqlite3_step(stmt);
+    sqlite3_finalize(stmt);stmt=NULL;
+    if(rc==SQLITE_ROW)return YES;
+    if(rc!=SQLITE_DONE || !execSQL(db,"BEGIN IMMEDIATE",error))return NO;
+    BOOL ok=sqlite3_prepare_v2(db,"SELECT id,anchor,last_seq,payload FROM coverage WHERE direction='after' AND first_seq>0",-1,&stmt,NULL)==SQLITE_OK;
+    NSMutableDictionary *fixes=[NSMutableDictionary dictionary];
+    while(ok && (rc=sqlite3_step(stmt))==SQLITE_ROW){
+        NSAutoreleasePool *pool=[[NSAutoreleasePool alloc] init];
+        long long anchor=sqlite3_column_int64(stmt,1);
+        NSData *blob=[NSData dataWithBytes:sqlite3_column_blob(stmt,3) length:sqlite3_column_bytes(stmt,3)];
+        id list=[blob length]?[NSPropertyListSerialization propertyListFromData:blob mutabilityOption:NSPropertyListImmutable format:NULL errorDescription:NULL]:nil;
+        NSMutableSet *ids=[NSMutableSet set];
+        if([list isKindOfClass:[NSArray class]])for(id value in list)
+            [ids addObject:[NSNumber numberWithLongLong:OCMessageInteger(value)]];
+        long long last=OCConfirmedPrefix(anchor,ids);
+        if(last==anchor || last<sqlite3_column_int64(stmt,2))
+            [fixes setObject:[NSNumber numberWithLongLong:last==anchor?0:last] forKey:[NSNumber numberWithLongLong:sqlite3_column_int64(stmt,0)]];
+        [pool drain];
+    }
+    if(rc!=SQLITE_DONE)ok=NO;
+    if(stmt)sqlite3_finalize(stmt);
+    stmt=NULL;
+    if(ok && [fixes count])ok=sqlite3_prepare_v2(db,"UPDATE coverage SET first_seq=CASE WHEN ?1=0 THEN 0 ELSE anchor+1 END,last_seq=?1,has_more=1 WHERE id=?2",-1,&stmt,NULL)==SQLITE_OK;
+    for(NSNumber *key in fixes){
+        if(!ok)break;
+        sqlite3_reset(stmt);
+        sqlite3_bind_int64(stmt,1,[[fixes objectForKey:key] longLongValue]);
+        sqlite3_bind_int64(stmt,2,[key longLongValue]);
+        ok=sqlite3_step(stmt)==SQLITE_DONE;
+    }
+    if(stmt)sqlite3_finalize(stmt);
+    if(ok)ok=execSQL(db,"INSERT OR REPLACE INTO sync_meta(name,value) VALUES('after_prefix_v1',1);COMMIT",error);
+    if(!ok)execSQL(db,"ROLLBACK",NULL);
+    return ok;
 }
 @implementation HistoryStore
 - (id)initWithPath:(NSString *)path error:(NSString **)error {
@@ -100,6 +174,10 @@ static NSInteger historyOrder(id left,id right,void *context){
         "BEGIN SELECT RAISE(IGNORE); END;"
         "PRAGMA user_version=3;COMMIT;",error)){
         execSQL(db,"ROLLBACK",NULL);[self release];return nil;
+    }
+    if(!repairAfterProofs(db,error)){
+        if(error && !*error)*error=@"Cannot verify history coverage";
+        [self release];return nil;
     }
     return self;
 }
@@ -148,6 +226,9 @@ static NSInteger historyOrder(id left,id right,void *context){
     return ok;
 }
 - (BOOL)mergeMessages:(NSArray *)messages chat:(long long)chat error:(NSString **)error {
+    return [self mergeMessages:messages chat:chat preserving:nil error:error];
+}
+- (BOOL)mergeMessages:(NSArray *)messages chat:(long long)chat preserving:(NSMutableDictionary *)preserved error:(NSString **)error {
     if(chat<=0 || ![messages isKindOfClass:[NSArray class]]) { if(error) *error=OCT(@"消息格式无效",@"Invalid message"); return NO; }
     NSMutableArray *prepared=[NSMutableArray array];
     // This path handles authoritative rows, including sent messages and
@@ -166,20 +247,26 @@ static NSInteger historyOrder(id left,id right,void *context){
         NSData *payload=[NSPropertyListSerialization dataFromPropertyList:row format:NSPropertyListBinaryFormat_v1_0 errorDescription:NULL];
         if(!payload){if(error)*error=OCT(@"消息无法保存",@"Cannot encode message");return NO;}
         [seen addObject:key];
-        [prepared addObject:[NSArray arrayWithObjects:key,payload,nil]];
+        [prepared addObject:[NSArray arrayWithObjects:key,payload,row,nil]];
     }
     if(![prepared count]) return YES;
     if(!execSQL(db,"BEGIN IMMEDIATE",error)) return NO;
     sqlite3_stmt *stmt=NULL; BOOL ok=YES;
     if(sqlite3_prepare_v2(db,"INSERT OR REPLACE INTO messages(chat_id,seq,payload) VALUES(?,?,?)",-1,&stmt,NULL)!=SQLITE_OK) ok=NO;
+    sqlite3_stmt *lookup=NULL;
+    if(ok)ok=sqlite3_prepare_v2(db,"SELECT payload FROM messages WHERE chat_id=? AND seq=?",-1,&lookup,NULL)==SQLITE_OK;
     for(NSArray *entry in prepared) {
         if(!ok) break;
         NSNumber *seq=[entry objectAtIndex:0]; NSData *payload=[entry objectAtIndex:1];
+        int replay=checkReplay(lookup,chat,seq,payload,[entry objectAtIndex:2],preserved);
+        if(replay<0){ok=NO;break;}
+        if(replay>0)continue;
         sqlite3_reset(stmt); sqlite3_clear_bindings(stmt);
         sqlite3_bind_int64(stmt,1,chat); sqlite3_bind_int64(stmt,2,[seq longLongValue]);
         sqlite3_bind_blob(stmt,3,[payload bytes],(int)[payload length],SQLITE_TRANSIENT);
         if(sqlite3_step(stmt)!=SQLITE_DONE) ok=NO;
     }
+    if(lookup)sqlite3_finalize(lookup);
     if(stmt) sqlite3_finalize(stmt);
     if(ok) ok=execSQL(db,"COMMIT",error);
     if(!ok) { if(error && !*error) *error=[NSString stringWithUTF8String:sqlite3_errmsg(db)]; execSQL(db,"ROLLBACK",NULL); }
@@ -208,10 +295,15 @@ static NSInteger historyOrder(id left,id right,void *context){
     return ok;
 }
 - (BOOL)storePage:(NSArray *)messages chat:(long long)chat direction:(NSString *)direction anchor:(long long)anchor hasMore:(BOOL)hasMore error:(NSString **)error {
+    return [self storePage:messages chat:chat direction:direction anchor:anchor hasMore:hasMore preserving:nil error:error];
+}
+- (BOOL)storePage:(NSArray *)messages chat:(long long)chat direction:(NSString *)direction anchor:(long long)anchor hasMore:(BOOL)hasMore preserving:(NSMutableDictionary *)preserved error:(NSString **)error {
     if(![messages isKindOfClass:[NSArray class]] || chat<=0 || anchor<0 || !([direction isEqual:@"before"] || [direction isEqual:@"after"])) { if(error) *error=OCT(@"无效历史页",@"Invalid history page"); return NO; }
     if(!execSQL(db,"BEGIN IMMEDIATE",error)) return NO;
     sqlite3_stmt *stmt=NULL; BOOL ok=YES; long long first=0,last=0;
     if(sqlite3_prepare_v2(db,"INSERT OR REPLACE INTO messages(chat_id,seq,payload) VALUES(?,?,?)",-1,&stmt,NULL)!=SQLITE_OK) ok=NO;
+    sqlite3_stmt *lookup=NULL;
+    if(ok)ok=sqlite3_prepare_v2(db,"SELECT payload FROM messages WHERE chat_id=? AND seq=?",-1,&lookup,NULL)==SQLITE_OK;
     NSMutableArray *ids=[NSMutableArray array]; NSMutableSet *seen=[NSMutableSet set];
     for(NSDictionary *row in messages) {
         if(!ok || ![row isKindOfClass:[NSDictionary class]]) { ok=NO; break; }
@@ -225,14 +317,32 @@ static NSInteger historyOrder(id left,id right,void *context){
         [seen addObject:idNum]; [ids addObject:idNum];
         NSData *payload=[NSPropertyListSerialization dataFromPropertyList:row format:NSPropertyListBinaryFormat_v1_0 errorDescription:NULL];
         if(!payload) { ok=NO; break; }
-        sqlite3_reset(stmt); sqlite3_clear_bindings(stmt); sqlite3_bind_int64(stmt,1,chat); sqlite3_bind_int64(stmt,2,seq); sqlite3_bind_blob(stmt,3,[payload bytes],(int)[payload length],SQLITE_TRANSIENT);
-        if(sqlite3_step(stmt)!=SQLITE_DONE) { ok=NO; break; }
+        int replay=checkReplay(lookup,chat,idNum,payload,row,preserved);
+        if(replay<0){ok=NO;break;}
+        if(!replay){
+            sqlite3_reset(stmt); sqlite3_clear_bindings(stmt); sqlite3_bind_int64(stmt,1,chat); sqlite3_bind_int64(stmt,2,seq); sqlite3_bind_blob(stmt,3,[payload bytes],(int)[payload length],SQLITE_TRANSIENT);
+            if(sqlite3_step(stmt)!=SQLITE_DONE) { ok=NO; break; }
+        }
         if(!first || seq<first) first=seq; if(seq>last) last=seq;
     }
+    if(lookup)sqlite3_finalize(lookup);
     if(stmt) sqlite3_finalize(stmt); stmt=NULL;
+    // Retain every returned ID for exact page playback, but only certify
+    // the contiguous suffix of a sparse before page for range stitching.
+    if(ok && [direction isEqual:@"before"] && last>0 && last-first+1!=(long long)[seen count]){
+        long long start=last;
+        while(start>first && [seen containsObject:[NSNumber numberWithLongLong:start-1]])start--;
+        first=start;hasMore=YES;
+    }
+    if(ok && [direction isEqual:@"after"] && last>0){
+        long long certified=OCConfirmedPrefix(anchor,seen);
+        if(certified<last)hasMore=YES;
+        if(certified==anchor)first=last=0;
+        else last=certified;
+    }
     if(ok) {
         NSData *list=[NSPropertyListSerialization dataFromPropertyList:ids format:NSPropertyListBinaryFormat_v1_0 errorDescription:NULL];
-        if(list && sqlite3_prepare_v2(db,"DELETE FROM coverage WHERE chat_id=? AND direction=? AND anchor=? AND first_seq=? AND last_seq=?",-1,&stmt,NULL)!=SQLITE_OK) ok=NO;
+        if(!list || sqlite3_prepare_v2(db,"DELETE FROM coverage WHERE chat_id=? AND direction=? AND anchor=? AND first_seq=? AND last_seq=?",-1,&stmt,NULL)!=SQLITE_OK) ok=NO;
         if(ok) {
             sqlite3_bind_int64(stmt,1,chat); sqlite3_bind_text(stmt,2,[direction UTF8String],-1,SQLITE_TRANSIENT); sqlite3_bind_int64(stmt,3,anchor); sqlite3_bind_int64(stmt,4,first); sqlite3_bind_int64(stmt,5,last);
             if(sqlite3_step(stmt)!=SQLITE_DONE) ok=NO;
@@ -479,6 +589,22 @@ fail:
 // Highest message sequence that belongs to a server-confirmed coverage interval.
 // Messages saved from sends or legacy imports without a coverage row are not trusted
 // as a complete on-screen history window.
+- (int)missingBefore:(long long)anchor chat:(long long)chat limit:(int)limit {
+    if(anchor<=1 || chat<=0 || limit<=0)return limit;
+    sqlite3_stmt *q=NULL;
+    const char *sql="SELECT max(last_seq) FROM coverage WHERE chat_id=? AND first_seq>0 AND last_seq<?";
+    if(sqlite3_prepare_v2(db,sql,-1,&q,NULL)!=SQLITE_OK)return limit;
+    sqlite3_bind_int64(q,1,chat);
+    sqlite3_bind_int64(q,2,anchor);
+    if(sqlite3_step(q)==SQLITE_ROW){
+        long long end=sqlite3_column_int64(q,0);
+        // A zero-width gap can occur after a timestamp mismatch. The caller
+        // already tried local reuse and explicitly needs a server recheck.
+        if(end>0 && end<anchor-1)limit=(int)MIN((long long)limit,anchor-end-1);
+    }
+    sqlite3_finalize(q);
+    return limit;
+}
 - (long long)highestSeqForChat:(long long)chat error:(NSString **)error {
     sqlite3_stmt *stmt=NULL;
     long long seq=-1;

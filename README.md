@@ -1,118 +1,92 @@
-# 旧聊 iOS2 客户端（测试版）
+# 旧聊 1.0 · iPhone OS 2 起
 
-[English](README.en.md)
+[English](README.en.md) · [下载 1.0](https://github.com/ADkatel/oldchat-ios2/releases/tag/v1.0.0) · [反馈问题](https://github.com/ADkatel/oldchat-ios2/issues)
 
-> **测试版（Beta）**  
-> 本项目仍在开发与实机验证阶段，功能、协议兼容性和稳定性均可能变化。升级前请备份设备数据，并避免把本客户端作为重要账号的唯一使用入口。
+在旧款 iPhone 上读群消息，在 iPhone 4 上发照片，在第一代 iPad 上一边翻会话、一边看朋友圈。旧聊是一款用 Objective-C 和同期 UIKit 编写的**非官方社区客户端**，连接[旧聊](https://oc.mcl0.cn/)服务，支持简体中文和英文。
 
-旧聊的 iPhone OS 2 原生客户端。接口与协议参考[旧聊官网](https://oc.mcl0.cn/)公开文档及旧聊社区资料，使用 UIKit 2 编写，面向 ARMv6 与 ARMv7 设备。
+## 选择安装包
 
-## 下载
+| 设备示例 | 最低系统 | 下载 |
+|---|---|---|
+| 初代 iPhone、iPhone 3G、iPod touch 1 / 2 | iPhone OS 2.0 | [1.0-armv6 IPA](https://github.com/ADkatel/oldchat-ios2/releases/download/v1.0.0/OldChat2-1.0-armv6.ipa) |
+| iPhone 3GS、iPhone 4、第一代 iPad | iPhone OS 3.0 | [1.0-armv7 IPA](https://github.com/ADkatel/oldchat-ios2/releases/download/v1.0.0/OldChat2-1.0-armv7.ipa) |
 
-当前版本：`0.5.3-beta`。两个包均为本地测试签名 IPA（application-identifier=local.adkatel.oldchat2），需要越狱设备及对应的安装方式。
+[SHA-256 校验清单](https://github.com/ADkatel/oldchat-ios2/releases/download/v1.0.0/SHA256SUMS.txt) · [全部版本](https://github.com/ADkatel/oldchat-ios2/releases)
 
-| 架构 | 适用设备 | 最低系统 | 安装包 |
-|---|---|---|---|
-| ARMv6 | iPhone 2G、iPhone 3G、iPod touch 1G、iPod touch 2G | iPhone OS 2.0 | [OldChat2-0.5.3-armv6-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.3-beta/OldChat2-0.5.3-armv6-beta.ipa) |
-| ARMv7 | iPhone 3GS, iPhone 4, iPad 1 | iPhone OS 3.0 | [OldChat2-0.5.3-armv7-beta.ipa](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.3-beta/OldChat2-0.5.3-armv7-beta.ipa) |
+在「我的 → 设置 → 通用 → 关于旧聊」可看到 `1.0-armv6` 或 `1.0-armv7`。安装器若只显示数字构建号，`1.0.6` 对应 ARMv6，`1.0.7` 对应 ARMv7。两者均为 1.0 正式版。
 
-校验：
+两份 IPA 均使用本地签名，需要支持这类签名的越狱安装环境。**3GS 和 iPad 选 ARMv7**。表中为构建下限，各机型仍需运行自身支持的系统版本。升级前请备份应用数据，保留原应用并覆盖安装。应用标识沿用 `local.adkatel.oldchat2`。
 
-- ARMv6 SHA256 `7a04ef47fb9441ca45be972229b6b4e9a8b7c7f9677a9baa3896fc7726b1dadb`
-- ARMv7 SHA256 `691a375803a6ae9a9949ca8963e78aa8c72b046af5f02fcd636d127988f0645e`
-- 也可以从 [SHA256SUMS.txt](https://github.com/ADkatel/oldchat-ios2/releases/download/v0.5.3-beta/SHA256SUMS.txt) 下载校验清单。
+- ARMv6 设备运行 iPhone OS 2 时，请参阅 [appinstall-ios2 安装说明](https://github.com/ADkatel/appinstall-ios2)。
+- 其他组合请使用与设备系统兼容的安装工具。仓库不附 SDK 或通用安装器。
+- 首次登录需要联网。进入「我的 → 设置 → 语言」可以切换中英文。
 
-3GS 和 iPad 共用 ARMv7 包。iPad 横屏使用分栏，竖屏使用单栏。
+## 实机界面
 
-只有 **ARMv6 + iPhone OS 2** 的组合需要使用 appinstall-ios2；其他组合使用对应设备/系统的安装方式。
+| 消息 | 通讯录 | 我的 |
+|:---:|:---:|:---:|
+| ![iPhone 4 消息列表](screenshots/iphone-messages.png) | ![iPhone 4 通讯录](screenshots/iphone-contacts.png) | ![iPhone 4 个人页](screenshots/iphone-profile.png) |
 
-## 当前验证状态
+![iPad 横屏分栏，左侧会话列表，右侧群聊与引用回复](screenshots/ipad-chat.png)
 
-- 0.5.3 两个包已通过构建、部署目标、包结构与本地应用身份校验；主机测试覆盖历史存储与迁移、动态、上传、离线待发和 Lua 运行时预算。
-- iPhone OS 3.0 是 ARMv7 的构建下限；真机安装、网络与界面回归仍由使用者在对应设备上验证。
-- 本版本仍为测试版，详细说明见对应的 GitHub Release 页面。
+截图来自 iPhone 4 和第一代 iPad。姓名、账号、消息等私人文字已用 X 替换，头像保留。不同系统的控件和可用功能会有差异。
 
-## 功能范围
+## 聊天与查找
 
-- UIKit 2 原生界面，不使用 SwiftUI 或 WebView；手机使用竖屏，iPad 支持横竖屏。
-- 登录与钥匙串会话；消息、群聊、联系人、好友申请、朋友圈与发现页。
-- 文本、引用、撤回、系统消息、图片、静态表情、文件、语音和部分小程序卡片的展示与受限交互。
-- 本地 SQLite 历史缓存、分页与前台同步；服务器请求带增量水位与去重。
-- 主题、设置、缓存管理与聊天记录导出等辅助功能。
+- **私聊和群聊**　会话列表显示未读数量、在线状态、置顶和免打扰。点标题打开资料，点头像查看对方主页。长按消息可以引用、转发或多选，自己的消息在服务允许时可以撤回。点引用摘要可定位原消息。
+- **图片、语音和文件**　点输入栏的加号选择相册、收藏表情、视频或文件。有麦克风时，清空输入框后按住麦克风录音，松开发送。上滑后松开取消，松手前滑回可继续录制。语音播放和视频格式受系统能力限制。
+- **翻看历史**　打开会话先读本机已有内容，再同步新消息。向上加载更早记录时优先复用连续缓存，遇到缺口再补取。离线也能看已保存的消息，未发出的文字有感叹号，联网后可手动重发。
+- **找回内容**　在资料页打开「查找聊天记录」，可以按关键词、群成员、日期、图片与视频、链接、小程序或名片缩小范围。文件有独立的会话文件和群文件入口，支持筛选、排序、上传和下载。
 
-测试版的功能覆盖会随提交变化。部分入口仅提供展示，当前未完成或非目标范围的功能以源码和后续提交为准。
+## 通讯录与群聊
 
-## 安装
+在联系人和群聊之间切换，用搜索栏或字母索引找人。长按联系人可查看主页、发消息或修改备注。申请页集中处理好友申请、群邀请和入群申请，开启自动接受群邀请后隐藏对应栏目。
 
-这两个 IPA 采用本地测试签名（application-identifier=local.adkatel.oldchat2）：
+从群资料查看公告、群号和成员，修改本群昵称，或邀请好友。群主和管理员按权限管理成员、设置禁言和入群审核。点成员可查看资料或调出可用的管理操作。用户和群资料支持分享名片及举报。
 
-- **ARMv6 + iPhone OS 2**：使用 [appinstall-ios2](https://github.com/ADkatel/appinstall-ios2) 完成 ad-hoc 签名与安装。
-- **其他组合（包括 ARMv7）**：使用对应设备与系统可用的越狱安装方式自行处理签名/安装；本仓库不包含 ARMv7 安装器。
+## 发现
 
-安装前建议先备份设备上的应用数据。首次运行会连接旧聊服务；客户端中的服务端地址与 Noise 公钥为固定配置，旧聊服务端变更后需要更新源码并重新构建。
+![iPad 上的发现菜单与朋友圈](screenshots/ipad-moments.png)
 
-## 构建
+- **朋友圈**　每条动态可配最多 9 张图片并设置可见范围。打开详情看大图、点赞、评论和回复，从「动态」回到发生互动的帖子。
+- **表情与主题**　在表情包广场预览、收藏和投稿，或批量加入相册图片。主题装扮按「我的」和「商店」管理，效果取决于主题资源与客户端支持的项目。
+- **小程序**　搜索商店、下载兼容的小程序，或导入本地 `.cip` 包。长按已安装项目可以管理或导出。内置 Lua 运行环境只提供部分宿主接口，依赖其他平台能力的程序可能无法启动。
+- **社区**　在群发现查找群聊，通过公开法庭查看公示内容。开放平台和审核工作台的可用操作由账号权限决定。
 
-构建环境为 Linux（项目在 Debian 上验证），需要：
+## 我的与设置
 
-- Clang 19；
-- cctools / `arm-apple-darwin9` 工具链；
-- iPhoneOS 2.0 SDK 与 iPhoneOS 4.3 SDK；
-- Python 3；
-- 可用的 C 标准库与 cctools 头文件环境。
+点个人资料可修改昵称、签名、头像和背景。在「我的举报」中可查看处理进度。旧币页提供余额、明细、签到、刮刮乐和称号管理，聊天中可收发红包、查看领取记录。具体可用性以服务器返回为准。
 
-SDK 与工具链不包含在本仓库中。`build.sh` 默认从 `~/ios2` 查找工具链与 SDK，也可以通过 `OC_TOOLCHAIN_ROOT` 指定根目录。
+| 路径 | 可以做什么 |
+|---|---|
+| 设置 → 账号与安全、多账号管理 | 管理黑名单、自动接受群邀请，切换已保存的账号 |
+| 设置 → 消息通知 | 分别控制总开关、私聊与群聊提醒 |
+| 设置 → 通用 | 关闭动画，在 iPad 选择竖屏时是否保留侧栏 |
+| 通用 → 管理存储空间 | 分开管理聊天记录和媒体缓存，按图片、语音、文件选择保留 7 天、30 天或永不自动清理 |
+| 通用 → 导出聊天记录 | 按会话或一次导出本机已缓存的文字记录为 TXT，未同步的历史和附件原件不在导出范围 |
+| 通用 → 关于旧聊 | 手动检查正式版本、导出诊断日志。提交反馈前请检查日志是否包含私人信息 |
 
-```text
-bash build.sh ios2     # ARMv6，最低 iPhone OS 2.0
-bash build.sh armv7    # ARMv7，最低 iPhone OS 3.0
-bash build.sh all      # 依次构建两个包
+## 兼容性与已知限制
+
+手机采用竖屏布局。iPad 横屏显示双栏，竖屏可选单栏或双栏。客户端根据设备调整历史读取量、缩略图和内存预算。老系统依赖前台同步，离开应用后无法保证持续收信。部分新表情会转为文本，旧系统也可能无法连接 GitHub 检查更新。
+
+服务地址和公钥固定在客户端内，服务迁移时可能需要升级。极端情况下，超过 200 个会话具有完全相同的毫秒时间戳，服务器分页可能无法继续。客户端会保留同步位置，稍后重试。请勿将本地缓存当作完整备份。
+
+## 从源码构建
+
+在 Debian 上准备 Clang 19、cctools 的 `arm-apple-darwin9` 工具、Python 3、zip，以及 iPhoneOS 2.0 和 4.3 SDK。默认在 `~/ios2` 下寻找 `tools/bin`、`iPhoneOS2.0.sdk` 和 `iPhoneOS4.3.sdk`。
+
+```sh
+export OC_TOOLCHAIN_ROOT="$HOME/ios2"
+bash build.sh all
+python3 verify_package.py ios2 OldChat2.ipa
+python3 verify_package.py armv7 OldChat2-armv7.ipa
 ```
 
-输出文件为 `OldChat2.ipa`（ARMv6）和 `OldChat2-armv7.ipa`（ARMv7）。设置 `OC_CHECKS=1` 时会额外编译测试程序。打包后可用 `verify_package.py` 检查架构、部署目标、包结构与签名分配空间。
+也可单独运行 `bash build.sh ios2` 或 `bash build.sh armv7`。脚本生成预留签名空间的构建产物，安装前还需签名。主机回归入口为 [host_checks.sh](host_checks.sh)，覆盖消息存储迁移、分页、离线待发、媒体复用、版本检查和 Lua 运行时。
 
-## 仓库结构
+## 项目与许可
 
-```text
-main.m                   主界面与业务逻辑
-*.inc                    功能模块（消息、联系人、设置、朋友圈、主题等）
-Wire.m /.h               Noise 加密传输
-HistoryStore.m /.h       SQLite 历史缓存与分页
-MiniNotes/               Lua 小程序运行环境与打包脚本
-vendor/                  Monocypher、cJSON、Lua 5.4 等依赖及许可证
-Cards/                   界面图像资源
-build.sh                 构建脚本
-verify_package.py        IPA 结构与架构校验
-```
+感谢[旧聊官网](https://oc.mcl0.cn/)、[接口文档](https://oc.mcl0.cn/api-docs)维护者和参与实机反馈的社区成员。较新设备可参考[旧聊 iOS 12 分支](https://github.com/ningweb1145/oldchat-ios/tree/ios12)。本移植由 ADkatel 维护，部分代码和文档由 AI 工具辅助完成。
 
-## 已知限制
-
-- 仍为测试版，部分功能、异常路径与设备组合未完成验证。
-- 普通 iPhone OS 2 应用没有现代后台任务；本客户端以前台同步为主，按 Home 结束进程后不会持续接收消息。
-- 服务端地址与公钥固定在源码中，服务端迁移时客户端会失联，需要更新代码。
-- ARMv6 与 ARMv7 分别面向不同的系统与设备范围；本仓库不提供通用 ARMv7 安装器。
-- 部分现代表情、媒体范围和协议扩展只提供静态或受限展示。
-- 升级前请保留可回退的旧版本与设备数据备份。
-
-## iOS 12 版本（参考）
-
-旧聊另有适配 iOS 12 的 UIKit 分支，供较新设备使用：
-
-- [旧聊 iOS 12 版（UIKit，ios12 分支）](https://github.com/ningweb1145/oldchat-ios/tree/ios12)
-- [该项目 Releases](https://github.com/ningweb1145/oldchat-ios/releases)
-
-该分支仅作为少量实现思路参考；本项目的协议与接口以[旧聊官网](https://oc.mcl0.cn/)公开文档和旧聊社区资料为准。
-
-## 贡献与感谢
-
-本项目的主要贡献来自**旧聊社区**和**[旧聊官网](https://oc.mcl0.cn/)**。旧聊的服务、协议、公开接口文档以及社区长期使用与反馈，是本项目的基础；感谢旧聊社区成员和旧聊官网的开发者、维护者与参与者。
-
-本项目是非官方移植，不代表旧聊官网或旧聊社区。其他公开客户端或分支仅作少量实现思路参考。
-
-## 许可证
-
-- 本项目采用 MIT License，见 [LICENSE](LICENSE)。原有版权声明与第三方许可证予以保留。
-- 第三方依赖及许可证见 `vendor/LICENCE.md`、`vendor/LICENSE` 和 `vendor/lua54/`。
-- 接口文档：<https://oc.mcl0.cn/api-docs>
-
-iOS 2 移植与维护：ADkatel。部分代码与文档由 AI 工具协助完成。
+[MIT 许可证](LICENSE) · [Monocypher](vendor/LICENCE.md) · [cJSON](vendor/LICENSE) · [Lua 5.4](vendor/lua54/)

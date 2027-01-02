@@ -13,10 +13,12 @@
 - (NSSet *)removedSequencesForChat:(long long)chat;
 - (BOOL)clearMessagesForChat:(long long)chat error:(NSString **)error;
 - (BOOL)mergeMessages:(NSArray *)messages chat:(long long)chat error:(NSString **)error;
+- (BOOL)mergeMessages:(NSArray *)messages chat:(long long)chat preserving:(NSMutableDictionary *)preserved error:(NSString **)error;
 // Import older plist data as unconfirmed records, without overwriting newer rows.
 - (BOOL)importLegacy:(NSArray *)messages chat:(long long)chat error:(NSString **)error;
 // Atomically store a server-confirmed history page and its exact request boundary.
 - (BOOL)storePage:(NSArray *)messages chat:(long long)chat direction:(NSString *)direction anchor:(long long)anchor hasMore:(BOOL)hasMore error:(NSString **)error;
+- (BOOL)storePage:(NSArray *)messages chat:(long long)chat direction:(NSString *)direction anchor:(long long)anchor hasMore:(BOOL)hasMore preserving:(NSMutableDictionary *)preserved error:(NSString **)error;
 // Returns only a previously confirmed page for this exact cursor; nil means unknown.
 - (NSDictionary *)confirmedPageBefore:(long long)anchor chat:(long long)chat error:(NSString **)error;
 // Persist a complete poll response before advancing its pts, in one transaction.
@@ -28,6 +30,8 @@
 - (long long)committedPTS:(NSString **)error initialized:(BOOL *)initialized;
 - (BOOL)isHistoryStart:(long long)seq chat:(long long)chat error:(NSString **)error;
 - (NSArray *)coveredMessagesBefore:(long long)anchor chat:(long long)chat limit:(int)limit error:(NSString **)error;
+// Bound a before request at the nearest older certified island.
+- (int)missingBefore:(long long)anchor chat:(long long)chat limit:(int)limit;
 - (long long)highestSeqForChat:(long long)chat error:(NSString **)error;
 - (long long)highestCoveredSeqForChat:(long long)chat error:(NSString **)error;
 - (NSArray *)coveredMessagesThrough:(long long)upper chat:(long long)chat limit:(int)limit error:(NSString **)error;

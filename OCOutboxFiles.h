@@ -16,7 +16,7 @@ static NSSet *OCLivePartIDs(NSArray *index,long long owner){
         id rid=[item objectForKey:@"random_id"];
         if(![[NSNumber numberWithLongLong:owner] isEqual:[item objectForKey:@"uid"]] ||
            ![[item objectForKey:@"chat_id"] isKindOfClass:[NSNumber class]] || [[item objectForKey:@"chat_id"] longLongValue]<=0 ||
-           ![rid isKindOfClass:[NSNumber class]] || [rid longLongValue]<=0 || [rid longLongValue]>2147483647 ||
+           ![rid isKindOfClass:[NSNumber class]] || [rid longLongValue]<=0 || [rid longLongValue]>9007199254740991LL ||
            ![rid isEqual:[NSNumber numberWithLongLong:[rid longLongValue]]] || [ids containsObject:rid])return nil;
         [ids addObject:rid];
     }
@@ -27,9 +27,13 @@ static BOOL OCOrphanName(NSString *name,NSString *prefix,NSSet *ids){
     NSArray *parts=[[name substringFromIndex:[prefix length]] componentsSeparatedByString:@"-"];
     if([parts count]!=2 || ![OCPartKeys() containsObject:[parts objectAtIndex:1]])return NO;
     NSString *digits=[parts objectAtIndex:0];
-    if([digits length]>10)return NO;
+    // Never expand the old orphan deletion namespace to previously
+    // unrelated numeric names. Wide IDs have an explicit marker.
+    BOOL wide=[digits hasPrefix:@"r"];
+    if(wide)digits=[digits substringFromIndex:1];
+    if([digits length]>(wide?16:10))return NO;
     long long rid=[digits longLongValue];
-    return rid>0 && rid<=2147483647 && [digits isEqual:[NSString stringWithFormat:@"%lld",rid]] &&
+    return rid>0 && rid<=9007199254740991LL && wide==(rid>2147483647LL) && [digits isEqual:[NSString stringWithFormat:@"%lld",rid]] &&
            ![ids containsObject:[NSNumber numberWithLongLong:rid]];
 }
 static BOOL OCExpiredPart(NSString *path,time_t now){

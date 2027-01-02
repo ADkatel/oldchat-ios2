@@ -86,7 +86,7 @@
 - (BOOL)canReplacePadChat {
     if(!chat || !padList || transitioningPage || leavingChat || voiceHeld || selectedMessages ||
        mediaNavigation || photoPicker || previewPanel || (busy && !passiveRequest))return NO;
-    if([text.text length] || replySequence){
+    if([[self composerText] length] || replySequence){
         [self showMediaNotice:OCT(@"请先处理当前草稿",@"Finish this draft first")];return NO;
     }
     return [self allowMasterSelection];
@@ -96,7 +96,7 @@
     // The user may have switched master tabs many times since opening chat.
     // Restore what is on screen now, including its filter and scroll position.
     [padQuery resignFirstResponder];[self dismissComposerKeyboard];
-    if(text.editing || editingMessage)return NO;
+    if([self composerEditing] || editingMessage)return NO;
     [chatReturnMoments release];chatReturnMoments=nil;
     [chatSourceRows release];chatSourceRows=[padItems copy];
     chatSourceSection=padSection;chatSourceOffset=padList.contentOffset;
@@ -111,19 +111,27 @@
 - (void)closePadPane {
     if(![self splitPad] || padRotating || transitioningPage || leavingChat || !login.hidden || mediaNavigation ||
        photoPicker || dismissibleChatSheet || previewPanel || voiceHeld || (busy && !passiveRequest))return;
-    if(detailOverlay){
-        if([detailNavigation.viewControllers count]!=1 || !padReturnItem || !padReturnItem.enabled)return;
-        SEL close=padReturnItem.action;
-        if(close==@selector(closeMoments))[self closeMoments];
-        else if(close==@selector(closeServices))[self closeServices];
-        else if(close==@selector(closeDetail))[self closeDetail];
-    }else if(chat && padList){
+    if(detailOverlay)return;
+    if(chat && padList){
         if(chatReturnMoments)[self back];
         else [self leavePadChatReplacing:NO];
     }
 }
 - (void)padRequests {if([self leavePadChatForSelection])[self openContactRequests];}
 - (void)padInbox {if([self leavePadChatForSelection])[self openMomentInbox];}
+// Preserve the live stack, including a service's selected segment, query
+// and scroll offset. This test must run before allowMasterSelection.
+- (BOOL)padAlreadyShowing:(NSDictionary *)item tab:(NSInteger)tab index:(NSUInteger)index {
+    if(!detailNavigation || !detailOverlay)return NO;
+    NSString *route=field(item,@"route");
+    NSString *key=OCPadRootKey(tab,route,index);
+    if(!key)return NO;
+    if([padDetailKey isEqual:key])return YES;
+    // A service can also be presented directly, outside the master table.
+    NSArray *stack=detailNavigation.viewControllers;
+    id root=[stack count]?[stack objectAtIndex:0]:nil;
+    return tab==2 && [route isEqual:@"plaza"] && [root isKindOfClass:[OCServicePage class]] && [root isEmojiPlaza];
+}
 // Defer the entire selection, including dismissing the outgoing pane. A
 // separate run-loop pass between removal and presentation exposes an empty pane.
 - (void)finishPadRootSelection:(NSArray *)context {
@@ -133,8 +141,13 @@
        (detailNavigation ?: (id)[NSNull null])!=[context objectAtIndex:2])return;
     NSDictionary *row=[context objectAtIndex:3];
     NSUInteger index=[rows indexOfObjectIdenticalTo:row];
-    if(index==NSNotFound || ![self allowMasterSelection])return;
+    if(index==NSNotFound)return;
+    if([self padAlreadyShowing:row tab:section index:index])return;
+    BOOL replacingDetail=detailOverlay && detailNavigation!=nil;
+    if(![self allowMasterSelection])return;
+    if(replacingDetail)changingMaster=YES;
     [self selectMasterRow:row index:index];
+    if(replacingDetail)changingMaster=NO;
 }
 - (void)finishPadSelection:(NSArray *)context {
     if(!padList || padList!=[context objectAtIndex:0] || padSection!=number([context objectAtIndex:1]) ||
@@ -145,7 +158,8 @@
     [self selectPadRow:entry index:index];
 }
 - (void)selectPadRow:(NSDictionary *)entry index:(NSUInteger)index {
-    if(!entry || !chat || !padList)return;
+    if(!entry || !chat || !padList || padRotating || transitioningPage)return;
+    if([self padAlreadyShowing:entry tab:padSection index:index])return;
     NSDictionary *selection=[[entry retain] autorelease];
     long long cid=number([entry objectForKey:@"chat_id"]);
     if(padSection<2 && cid>0){
@@ -163,7 +177,6 @@
             style:UIBarButtonItemStyleBordered target:self action:@selector(closePadPane)];
         if(!padClose)padClose=[[UIBarButtonItem alloc] initWithTitle:OCT(@"关闭",@"Close")
             style:UIBarButtonItemStyleBordered target:self action:@selector(closePadPane)];
-        padEmptyTip.text=OCT(@"从左侧选择会话",@"Choose a conversation on the left");
     }
     if(chat && !selectedMessages && !latestControlVisible){
         UIBarButtonItem *action=[self chatControl:NO];
@@ -177,27 +190,65 @@
         else if(!landscape && (!current || current==padClose || current==padBack))nav.leftBarButtonItem=chatBackItem;
         else if(detailOverlay && (current==padClose || current==padBack))nav.leftBarButtonItem=nil;
     }
-    if(!detailOverlay || ![detailNavigation.viewControllers count])return;
-    UINavigationItem *item=[[detailNavigation.viewControllers objectAtIndex:0] navigationItem];
-    UIBarButtonItem *button=item.leftBarButtonItem;
-    if(landscape){
-        UIBarButtonItem *leading=chat?padBack:padClose;
-        if(button.target==self && (button.action==@selector(closeDetail) || button.action==@selector(closeMoments) || button.action==@selector(closeServices))){
-            if(padReturnItem!=button){
-                [padReturnItem release];padReturnItem=[button retain];
-            }
-            item.leftBarButtonItem=leading;
-        }else if(padReturnItem && (!button || button==padClose || button==padBack) && button!=leading)
-            item.leftBarButtonItem=leading;
-    }else if(padReturnItem){
-        if(!button || button==padClose || button==padBack)item.leftBarButtonItem=padReturnItem;
-        [padReturnItem release];padReturnItem=nil;
-    }
+    // Detail navigation items are owned by their own view controllers.
+    // Rotating or changing split mode must never replace their Close button.
 }
 // UIKit rotates the root controller. The master and detail hosts use its
 // local bounds so a rotated UIWindow never leaks screen coordinates here.
 - (BOOL)splitPad {
     return OCSplitPad(tabletLayout,screen.bounds.size.width,screen.bounds.size.height);
+}
+// Keep the master toolbar, search, list, and tabs on one rigid 320pt track.
+// In General it stays on this track between toggles, even when fully hidden.
+- (void)placePadMaster:(OCDetailFrame)master split:(BOOL)split {
+    CGFloat height=screen.bounds.size.height;
+    if(!chat && login.hidden){
+        bar.frame=CGRectMake(master.left,0,master.width,44);
+        CGRect list=table.frame;
+        list.origin.x=master.left;list.size.width=master.width;
+        table.frame=list;
+    }
+    if(padPanel)padPanel.frame=CGRectMake(master.left,0,320,height-49);
+    tabs.frame=CGRectMake(master.left,height-49,master.width,49);
+    searchHeader.frame=CGRectMake(master.left,44,master.width,44);
+    padDivider.hidden=NO;
+    padDivider.frame=CGRectMake(master.left+320,0,1,height);
+    padDivider.alpha=split?1.0f:0.0f;
+}
+- (BOOL)tracksPadMasterForPage:(UIViewController *)page {
+    return login.hidden && !chat && detailOverlay && !slidingOut &&
+        [page isKindOfClass:[OldChatDetailPage class]] && [(OldChatDetailPage *)page editsPadSplit];
+}
+- (void)stagePadMasterForPage:(UIViewController *)page {
+    if(!detailOverlay || !login.hidden || chat || slidingOut || [self splitPad] || padRotating)return;
+    BOOL track=[self tracksPadMasterForPage:page];
+    if(!track && bar.frame.origin.x>=0)return;
+    // Only the opaque detail is visible here. Give the parked primary list
+    // its final 320pt layout during navigation, not during the switch event.
+    BOOL enabled=[UIView areAnimationsEnabled];
+    [UIView setAnimationsEnabled:NO];
+    [self placePadMaster:OCPadMasterFrame(screen.bounds.size.width,NO,track) split:track];
+    [bar layoutIfNeeded];[table layoutIfNeeded];[tabs layoutIfNeeded];
+    [UIView setAnimationsEnabled:enabled];
+}
+- (void)animatePadPortraitLayoutChangeFromSplit:(BOOL)wasSplit {
+    if(!tabletLayout || !bar)return;
+    BOOL targetSplit=[self splitPad] && login.hidden;
+    if(wasSplit==targetSplit)return;
+    if(!uiReady || !ocMotion || ![UIView areAnimationsEnabled] || padRotating || !detailOverlay || chat){
+        [self layoutPadColumns];
+        [self layout:chat && [self composerEditing]];
+        return;
+    }
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(reconcilePadPage:) object:detailNavigation];
+    // Both endpoints already exist in live views. No hidden resize, delayed
+    // restoration or second transaction may compete with the opening motion.
+    [UIView beginAnimations:@"PadColumns" context:NULL];
+    [UIView setAnimationDuration:OCRootSlideMS/1000.0];
+    [UIView setAnimationCurve:UIViewAnimationCurveEaseInOut];
+    [UIView setAnimationBeginsFromCurrentState:YES];
+    [self layoutPadColumns];
+    [UIView commitAnimations];
 }
 - (void)layoutPadLogin {
     if(!tabletLayout || login.hidden)return;
@@ -210,36 +261,47 @@
 }
 - (void)layoutPadOverlay {
     if(!padSheet || !detailOverlay || !detailNavigation)return;
-    if(deferOverlayAttach)return;
-    CGSize viewport=screen.bounds.size;
-    BOOL split=[self splitPad] && login.hidden;
-    OCDetailFrame bounds=OCDetailFrames(viewport.width,viewport.height,split);
-    CGFloat width=bounds.width;
-    // A clear view still participates in hit testing. Clip the moving stack
-    // to its column and keep the real source page visible under it.
+    if(slidingOut)return;
+    // Only the stage carries content. Never reparent a right-hand page to
+    // screen, even briefly while rotating or swapping the selected root.
+    if(!padStage)return;
+    padPane.hidden=NO;
     padShade.clipsToBounds=YES;
-    // Keep one compositing surface across chat and detail replacements.
-    // Never detach a live navigation controller during a size change.
-    // Only the pane moves. Keep its clipping surface and z-order stable.
-    UIView *host=padPane ?: screen;
-    if(host==padPane)host.hidden=NO;
-    if(padShade.superview!=host)[host addSubview:padShade];
-    [host bringSubviewToFront:padShade];
-    padShade.frame=CGRectMake(host==screen?bounds.left:0,0,width,viewport.height);
-    if(host==padPane && (!split || padRotating))[screen bringSubviewToFront:host];
+    if(padShade.superview!=padStage)[padStage addSubview:padShade];
+    [padStage bringSubviewToFront:padShade];
+    padShade.frame=padStage.bounds;
+    CGSize viewport=padStage.bounds.size;
+    CGFloat width=viewport.width;
+    if(![self splitPad] || padRotating)[screen bringSubviewToFront:padPane];
     padSheet.frame=padShade.bounds;
     [self syncPadButtons];
     UIView *page=detailNavigation.view;
     if(detailNavigation.navigationBarHidden)[detailNavigation setNavigationBarHidden:NO animated:NO];
     if(detailNavigation.navigationBar.hidden)detailNavigation.navigationBar.hidden=NO;
     page.autoresizingMask=UIViewAutoresizingNone;
-    page.bounds=padSheet.bounds;
-    page.center=CGPointMake(width/2,viewport.height/2);
+    BOOL widthChanged=page.bounds.size.width!=width;
+    if(!CGRectEqualToRect(page.frame,padSheet.bounds))page.frame=padSheet.bounds;
     [page setNeedsLayout];[page layoutIfNeeded];
     // OS 3.2 can reserve the status area twice for an embedded navigation
     // bar. Correct only a measured overlap in the page's own coordinates.
     UINavigationBar *header=detailNavigation.navigationBar;
     UIView *body=detailNavigation.topViewController.view;
+    // Commit the title, grouped row backgrounds, labels and accessories
+    // inside the very same transaction as the viewport resize on OS 3.2.
+    if(widthChanged){
+        [header setNeedsLayout];[header layoutIfNeeded];
+        [body setNeedsLayout];[body layoutIfNeeded];
+        // OldChatDetailPage owns a root UIView with a grouped table inside.
+        // Only the visible controller may be laid out; parent rows are parked.
+        UIViewController *visible=detailNavigation.topViewController;
+        if([visible isKindOfClass:[OldChatDetailPage class]]){
+            UITableView *list=[(OldChatDetailPage *)visible tableView];
+            [list setNeedsLayout];[list layoutIfNeeded];
+            for(UITableViewCell *cell in [list visibleCells]){
+                [cell setNeedsLayout];[cell layoutIfNeeded];
+            }
+        }
+    }
     if(!padRotating && !transitioningPage && header.superview && body.window && header.window==body.window){
         CGRect h=[header convertRect:header.bounds toView:page];
         CGRect b=[body convertRect:body.bounds toView:page];
@@ -316,7 +378,6 @@
     padRotating=YES;
     tabs.userInteractionEnabled=NO;
     if(conversationTransition && !changingMaster)[self finishConversationTransition];
-    if(slidingOut && detailNavigation)[self settleOverlay:detailNavigation.view];
     [self rememberPadViewport];
 }
 - (void)finishPadRotation {
@@ -339,7 +400,7 @@
         }
         ++momentsRevision;
         tailRect=CGRectZero;
-        [self layout:chat && text.editing];
+        [self layout:chat && [self composerEditing]];
         if(padFollowTail && chat)[self scrollToLatest];
         else if(!table.dragging && !table.decelerating){
             CGFloat limit=MAX(0,table.contentSize.height-table.bounds.size.height);
@@ -380,65 +441,88 @@
 }
 - (void)layoutPadColumns {
     if(!tabletLayout)return;
-    CGFloat width=screen.bounds.size.width,height=screen.bounds.size.height;
+    CGFloat width=screen.bounds.size.width;
     BOOL split=[self splitPad] && login.hidden;
     BOOL showing=chat && login.hidden;
-    BOOL covered=showing || detailOverlay;
+    BOOL covered=showing || (detailOverlay && !slidingOut);
+    // In compact portrait with no conversation and no detail page, keep the
+    // placeholder pane laid out at the split right-column geometry behind the
+    // full-width master list. Rotation then only changes the column widths:
+    // the master narrows and reveals the already-positioned placeholder
+    // beside it, instead of moving a full-screen pane and bringing it front.
+    BOOL placeholderPane=login.hidden && !showing && !detailOverlay;
+    BOOL paneSplit=split || placeholderPane;
     if(!padPane){
         padPane=[[[UIView alloc] initWithFrame:screen.bounds] autorelease];
-        padPane.clipsToBounds=YES;
+        padStage=[[[UIView alloc] initWithFrame:padPane.bounds] autorelease];
         [screen insertSubview:padPane atIndex:0];
     }
-    CGFloat left=split?321:0;
     if(!padDivider){
         padDivider=[[[UIView alloc] initWithFrame:CGRectZero] autorelease];
         padDivider.userInteractionEnabled=NO;
         padDivider.backgroundColor=[UIColor colorWithRed:.37 green:.43 blue:.51 alpha:1];
         [screen insertSubview:padDivider belowSubview:padPane];
     }
-    // The divider is always at the master/pane boundary; alpha follows split
-    // so rotation fades it instead of creating a 1pt line mid-animation.
-    padDivider.hidden=NO;
-    padDivider.alpha=split?1.0f:0.0f;
-    padDivider.frame=CGRectMake(320,0,1,height);
-    padPane.frame=CGRectMake(left,0,width-left,height);
-    padPane.hidden=!split && !covered;
-    padPane.backgroundColor=chatPalette ?: screen.backgroundColor;
-    if(split && !padEmpty){
-        padEmpty=[[[UIView alloc] initWithFrame:padPane.bounds] autorelease];
-        padEmpty.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
-        UINavigationBar *head=[[[UINavigationBar alloc] initWithFrame:CGRectMake(0,0,width-left,44)] autorelease];
-        head.autoresizingMask=UIViewAutoresizingFlexibleWidth;
+    OCLayoutPadStage(screen,padPane,padStage,paneSplit);
+    // The pane stays mounted behind the full-width master in portrait and is
+    // already exposed by the master's width change during rotation. This is
+    // what makes the empty pane feel attached to the sidebar instead of
+    // appearing only after the rotation has finished.
+    padPane.hidden=!login.hidden;
+    padStage.backgroundColor=chatPalette ?: screen.backgroundColor;
+    if(!padEmpty){
+        padEmpty=[[[UIView alloc] initWithFrame:padStage.bounds] autorelease];
+        padEmpty.autoresizingMask=UIViewAutoresizingNone;
+        UINavigationBar *head=[[[UINavigationBar alloc] initWithFrame:CGRectMake(0,0,padStage.bounds.size.width,44)] autorelease];
+        head.tag=9800;
+        head.autoresizingMask=UIViewAutoresizingNone;
         [head pushNavigationItem:[[[UINavigationItem alloc] initWithTitle:OCT(@"旧聊",@"OldChat")] autorelease] animated:NO];
         [padEmpty addSubview:head];
-        UILabel *tip=label(CGRectMake(0,floor(height/2)-14,width-left,28),17);
-        tip.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleTopMargin|UIViewAutoresizingFlexibleBottomMargin;
+        UILabel *tip=label(CGRectMake(0,0,320,28),17);
+        tip.text=OCT(@"从左侧选择会话",@"Choose a conversation on the left");
+        tip.autoresizingMask=UIViewAutoresizingNone;
         padEmptyTip=tip;
         tip.textAlignment=UITextAlignmentCenter;tip.textColor=[UIColor darkGrayColor];
-        [padEmpty addSubview:tip];[padPane insertSubview:padEmpty atIndex:0];
+        [padEmpty addSubview:tip];[padStage insertSubview:padEmpty atIndex:0];
     }
-    padEmpty.hidden=showing || !split;
-    UIView *host=showing?padPane:screen;
+    // Keep the placeholder page itself live even while it is parked behind
+    // the full-width master column in portrait. Rotation then reveals an
+    // already laid-out page instead of mounting/unhiding one afterwards.
+    padEmpty.hidden=showing;
+    // Recompute the placeholder explicitly after every rotation/size change.
+    // Flexible autoresizing produced drifting text on the 3.2 rotation pass.
+    CGRect stageBounds=padStage.bounds;
+    padEmpty.frame=stageBounds;
+    UIView *padEmptyHeader=[padEmpty viewWithTag:9800];
+    padEmptyHeader.frame=CGRectMake(0,0,stageBounds.size.width,44);
+    [padEmptyHeader layoutIfNeeded];
+    // Move a fixed text layer. A stretched centered label re-rasterizes
+    // its contents at the final width on the first frame of rotation.
+    padEmptyTip.center=CGPointMake(floor(stageBounds.size.width/2),floor(stageBounds.size.height/2));
+    UIView *host=showing?padStage:screen;
     if(bar.superview!=host)[host addSubview:bar];
     if(table && table.superview!=host)[host addSubview:table];
-    if(composer && composer.superview!=padPane)[padPane addSubview:composer];
-    if(replyBar && replyBar.superview!=padPane)[padPane addSubview:replyBar];
+    if(composer && composer.superview!=padStage)[padStage addSubview:composer];
+    if(replyBar && replyBar.superview!=padStage)[padStage addSubview:replyBar];
     if(showing){
         [self createPadList];
-        padPanel.frame=CGRectMake(0,0,320,height-49);
         padPanel.hidden=NO;
         if(split && !padSection && !padRotating)[self visibleDialogs:[self cachedDialogs]];
     }else [self releasePadList];
-    CGFloat primary=(split || covered)?320:width;
-    tabs.frame=CGRectMake(0,height-49,primary,49);
+    BOOL track=[self tracksPadMasterForPage:detailNavigation.topViewController];
+    OCDetailFrame master=OCPadMasterFrame(width,split,track);
+    [self placePadMaster:master split:(split || track)];
     tabs.hidden=!login.hidden;
     [self syncPadButtons];
-    searchHeader.frame=CGRectMake(0,44,primary,44);
     if(!login.hidden)[self layoutPadLogin];
     if(padShade)[self layoutPadOverlay];
     // The right pane is always the curtain above the parked master column;
     // rotation slides the same pane right and reveals master/tabs/divider.
-    if(!padPane.hidden)[screen bringSubviewToFront:padPane];
+    padPane.userInteractionEnabled=split || covered;
+    if(!padPane.hidden){
+        if(covered)[screen bringSubviewToFront:padPane];
+        else [screen sendSubviewToBack:padPane];
+    }
     if(startupCover)[screen bringSubviewToFront:startupCover];
 }
 - (void)padSizeChanged {
@@ -453,7 +537,7 @@
     [metrics writeToFile:[OCDataRoot() stringByAppendingPathComponent:@"tmp/tablet-layout.txt"] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 #endif
     [self layoutPadColumns];
-    if(login.hidden && table)[self layout:chat && text.editing];
+        if(login.hidden && table)[self layout:chat && [self composerEditing]];
     if(padRotating && login.hidden && table){
         // Width-aware cell containers adapt every list without rebinding rows.
         // Only the scroll offset needs to be clamped/aligned for the new size.

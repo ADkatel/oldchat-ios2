@@ -1,5 +1,6 @@
 #ifndef OC_RECORDS_H
 #define OC_RECORDS_H
+#import "OCMessagePolicy.h"
 #import <Foundation/Foundation.h>
 static NSString *field(id obj, NSString *key) {
     if(![obj isKindOfClass:[NSDictionary class]]) return nil;
@@ -57,12 +58,7 @@ static NSArray *orderedMessages(NSArray *items){
     }
     return items;
 }
-static BOOL isRecalled(NSDictionary *row) {
-    id deleted=[row objectForKey:@"deleted"];
-    if([deleted respondsToSelector:@selector(boolValue)] && [deleted boolValue])return YES;
-    id ext=[row objectForKey:@"ext"];
-    return [ext isKindOfClass:[NSDictionary class]] && number([ext objectForKey:@"recalled_by"])>0;
-}
+static BOOL isRecalled(NSDictionary *row) { return OCMessageRecalled(row); }
 // The database and live window are ordered by sequence. A late read must
 // not undo a recall or local deletion. Otherwise keep the live object and
 // its presentation caches. The high-water mark still comes from storage.
@@ -78,8 +74,7 @@ static NSArray *OCMergeOpeningRows(NSArray *saved,NSArray *live,BOOL *needsLates
             [merged addObject:b];j++;
             if(y>0)*needsLatest=YES;
         }else{
-            BOOL preserve=number([a objectForKey:@"local_removed"]) ||
-                (isRecalled(a) && !number([b objectForKey:@"local_removed"]) && !isRecalled(b));
+            BOOL preserve=OCKeepStoredMessage(a,b);
             [merged addObject:preserve?a:b];i++;j++;
         }
     }
@@ -90,6 +85,73 @@ static NSArray *OCMergeOpeningRows(NSArray *saved,NSArray *live,BOOL *needsLates
         [merged addObject:b];
     }
     return merged;
+}
+// The latest server slice may be much shorter than the requested window.
+// Keep adjacent predecessors only, never stitch two disconnected islands.
+// Missing payloads are different from explicit, empty terminal pages.
+typedef enum {
+    OCPageMalformed, OCPageRows, OCPageEmptyLatest, OCPageEndOlder,
+    OCPageEmptyAfter, OCPageMissingTarget
+} OCPageMode;
+static OCPageMode OCHistoryPageMode(NSDictionary *reply,NSString *dir,long long anchor){
+    id items=[reply objectForKey:@"messages"] ?: [reply objectForKey:@"items"];
+    if(![items isKindOfClass:[NSArray class]])return OCPageMalformed;
+    BOOL before=[dir isEqual:@"before"];
+    id more=[reply objectForKey:before?@"has_more_before":@"has_more_after"];
+    if(more && ![more isKindOfClass:[NSNumber class]])return OCPageMalformed;
+    if([items count])return OCPageRows;
+    if([dir isEqual:@"around"])return OCPageMissingTarget;
+    if(![more isKindOfClass:[NSNumber class]] || [more boolValue])return OCPageMalformed;
+    if(!before)return OCPageEmptyAfter;
+    return anchor>0?OCPageEndOlder:OCPageEmptyLatest;
+}
+static BOOL OCEmptyNeedsRetry(OCPageMode mode,long long top,long long cursor,BOOL pending){
+    return (mode==OCPageEmptyLatest || mode==OCPageEmptyAfter) && (top>cursor || pending);
+}
+static BOOL OCBeforeTouchesAnchor(NSArray *items,long long anchor){
+    if(anchor<=1 || ![items count])return YES;
+    for(NSDictionary *item in items)
+        if(number([record(item) objectForKey:@"seq"])==anchor-1)return YES;
+    return NO;
+}
+static NSMutableArray *OCLatestWindow(NSArray *priorRows,NSArray *incoming,NSUInteger limit,
+                              BOOL more,BOOL *preservedNewer) {
+    *preservedNewer=NO;
+    if(!limit)return [NSMutableArray array];
+    if(![incoming count]){
+        NSUInteger count=MIN([priorRows count],limit);
+        return count?[NSMutableArray arrayWithArray:[priorRows subarrayWithRange:NSMakeRange([priorRows count]-count,count)]]:[NSMutableArray array];
+    }
+    long long first=[incoming count]?number([[incoming objectAtIndex:0] objectForKey:@"seq"]):0;
+    long long last=number([[incoming lastObject] objectForKey:@"seq"]);
+    NSMutableDictionary *bySeq=[NSMutableDictionary dictionaryWithCapacity:[priorRows count]];
+    for(NSDictionary *row in priorRows){
+        long long seq=number([row objectForKey:@"seq"]);
+        if(seq>0)[bySeq setObject:row forKey:[NSNumber numberWithLongLong:seq]];
+    }
+    long long start=first;
+    NSUInteger spare=[incoming count]<limit?limit-[incoming count]:0;
+    while(more && spare && start>1 && [bySeq objectForKey:[NSNumber numberWithLongLong:start-1]]){
+        start--;spare--;
+    }
+    NSMutableArray *fresh=[NSMutableArray arrayWithCapacity:limit];
+    for(long long seq=start;seq<first;seq++)
+        [fresh addObject:[bySeq objectForKey:[NSNumber numberWithLongLong:seq]]];
+    for(NSDictionary *row in incoming){
+        id old=[bySeq objectForKey:[NSNumber numberWithLongLong:number([row objectForKey:@"seq"])]];
+        [fresh addObject:(old && (OCKeepStoredMessage(old,row) || [old isEqual:row]))?old:row];
+    }
+    for(NSDictionary *row in priorRows){
+        if(number([row objectForKey:@"seq"])<=last)continue;
+        [fresh addObject:row];*preservedNewer=YES;
+    }
+    if([fresh count]>limit)[fresh removeObjectsInRange:NSMakeRange(0,[fresh count]-limit)];
+    return fresh;
+}
+// Only fill a missing part of the initial window. Older browsing stays explicit.
+static NSUInteger OCOpeningFillLimit(NSUInteger count,long long first,NSUInteger target,BOOL more,BOOL attempted){
+    if(attempted || !more || !count || count>=target || first<=1)return 0;
+    return (NSUInteger)MIN((long long)(target-count),first-1);
 }
 static id messageSender(NSDictionary *row) {
     id value=[row objectForKey:@"sender_id"];
@@ -104,6 +166,23 @@ static BOOL OCSystemMessage(NSDictionary *row) {
     if(isRecalled(row) || number([row objectForKey:@"type"])==6)return YES;
     NSString *kind=field(row,@"msg_type") ?: field(row,@"message_type") ?: field(row,@"type");
     return [kind isEqual:@"system"] || [kind isEqual:@"service"];
+}
+// A selection owns positive sequence numbers for exactly one conversation.
+// Cached plist strings and numeric live updates must identify the same row.
+static inline NSNumber *OCSelectionID(NSDictionary *row,long long cid){
+    if(cid<=0 || !record(row) || number([row objectForKey:@"local_removed"]) || OCSystemMessage(row))return nil;
+    if([row objectForKey:@"chat_id"] && number([row objectForKey:@"chat_id"])!=cid)return nil;
+    long long seq=number([row objectForKey:@"seq"]);
+    return seq>0?[NSNumber numberWithLongLong:seq]:nil;
+}
+static inline BOOL OCToggleMessage(NSMutableSet *ids,NSDictionary *row,long long cid,BOOL hidden){
+    if(!ids || hidden)return NO;
+    NSNumber *seq=OCSelectionID(row,cid);
+    if(!seq)return NO;
+    if([ids containsObject:seq])[ids removeObject:seq];
+    else if([ids count]<20)[ids addObject:seq];
+    else return NO;
+    return YES;
 }
 // Evidence and report targets are different sets. Use the first selected message
 // from each eligible sender, in display order, independent of NSSet ordering.
@@ -376,6 +455,13 @@ static long long OCEventChat(NSDictionary *event,NSDictionary *payload) {
     long long outer=number([event objectForKey:@"chat_id"]), inner=number([payload objectForKey:@"chat_id"]);
     if(outer>0 && inner>0 && outer!=inner)return 0;
     return outer>0?outer:inner;
+}
+// A delta can describe a more recent state than a page of replayed events.
+// Reads remain monotone. A delayed leave/mute must not undo newer state.
+static BOOL OCReplayDialogChange(int kind,BOOL stale,BOOL moreEvents,BOOL inSnapshot){
+    if(kind!=5 && kind!=6 && kind!=7)return YES;
+    if(stale || (moreEvents && inSnapshot))return NO;
+    return YES;
 }
 static void OCRecordMembership(NSMutableSet *left,int kind,long long cid) {
     if(!left || cid<=0)return;

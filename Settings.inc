@@ -1,15 +1,316 @@
 // Included in OldChat. All export reads run off the UI thread.
+// Release tags are parsed as numeric core + dot-separated prerelease ids.
+// Invalid tags are ignored by the update check; cached prices are not quotes.
+#include "OCSettingsAudit.h"
+static NSString *ocDisplayVersion(void) {
+    NSBundle *bundle=[NSBundle mainBundle];
+    return [bundle objectForInfoDictionaryKey:@"OCDisplayVersion"] ?:
+        [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
+}
+// Update check request/read state. Only one check runs at a time.
+static NSUInteger ocUpdateSerial=0;
+static NSUInteger ocUpdateUID=0;
+static UIViewController *ocUpdatePage=nil;
+static NSURLConnection *ocUpdateConnection=nil;
+static NSMutableData *ocUpdateFetchData=nil;
+static BOOL ocUpdateFetchDone=NO,ocUpdateFetchFailed=NO,ocUpdateFetchOverLimit=NO;
+static NSInteger ocUpdateFetchStatus=0;
+static NSUInteger ocUpdateFetchLimit=0;
+// Diagnostic export request state and last explicitly saved path.
+static NSUInteger ocDiagnosticSerial=0;
+static NSUInteger ocDiagnosticUID=0;
+static UIViewController *ocDiagnosticPage=nil;
+static NSString *ocLastDiagnosticPath=nil;
+static NSUInteger ocLastDiagnosticUID=0;
+- (void)copyTextToClipboard:(NSString *)value {
+    if(![value length])return;
+    Class pasteboard=NSClassFromString(@"UIPasteboard");
+    id board=pasteboard?[pasteboard performSelector:@selector(generalPasteboard)]:nil;
+    if([board respondsToSelector:@selector(setString:)]) [board performSelector:@selector(setString:) withObject:value];
+    [localClipboard release]; localClipboard=[value copy];
+}
+- (void)openProjectHome {
+    NSString *urlString=@"https://github.com/ADkatel/oldchat-ios2";
+    [self copyTextToClipboard:urlString];
+    if(![[UIApplication sharedApplication] openURL:[NSURL URLWithString:urlString]])
+        [self notify:OCT(@"无法打开浏览器",@"Cannot open browser") message:[NSString stringWithFormat:OCT(@"地址已复制：%@",@"Address copied: %@"),urlString]];
+}
+- (void)renderAbout {
+    detailPage.title=OCT(@"关于旧聊",@"About OldChat");
+    [detailRows removeAllObjects];
+    detailPage.tableView.tableFooterView=nil;
+    NSString *version=ocDisplayVersion();
+    [self detailRow:OCT(@"版本",@"Version") value:version action:nil identifier:nil];
+    [self detailRow:OCT(@"项目主页",@"Project home") value:@"github.com/ADkatel/oldchat-ios2" action:@"openGitHub" identifier:nil];
+    [self detailRow:OCT(@"检查更新",@"Check for updates")
+              value:updateChecking?OCT(@"正在检查…",@"Checking…"):OCT(@"仅提示新版本，不下载安装",@"Notifies only; no download/install")
+             action:updateChecking?nil:@"checkUpdate" identifier:nil];
+    [self detailRow:OCT(@"导出诊断日志",@"Export diagnostic logs")
+              value:exportingLogs?OCT(@"正在导出…",@"Exporting…"):OCT(@"保存到 Documents/Logs",@"Saved to Documents/Logs")
+             action:exportingLogs?nil:@"exportLogs" identifier:nil];
+    if([ocLastDiagnosticPath length] && ocLastDiagnosticUID==uid)
+        [self detailRow:OCT(@"复制最近导出的日志路径",@"Copy last diagnostic path")
+                  value:ocLastDiagnosticPath action:@"copyDiagnosticPath" identifier:nil];
+    [self detailRow:OCT(@"开源许可",@"Open-source licenses") value:@"MIT / Monocypher / cJSON / Lua" action:nil identifier:nil];
+    CGFloat width=[self detailWidth];
+    CGFloat span=MAX(120,OCContentMeasure(width,24,OCReadingWidth));
+    OCHintPanel *footer=[[[OCHintPanel alloc] initWithFrame:CGRectMake(0,0,width,140)] autorelease];
+    footer.tag=2911;
+    footer.autoresizingMask=UIViewAutoresizingFlexibleWidth;
+    UILabel *note=label(CGRectMake(0,0,span,110),13);
+    note.tag=2912;
+    note.numberOfLines=0;
+    note.textColor=[UIColor darkGrayColor];
+    note.textAlignment=UITextAlignmentCenter;
+    note.text=OCT(@"旧聊 iOS2 客户端以 MIT 许可证发布。\n第三方组件：Monocypher（BSD-2-Clause / CC0）、cJSON（MIT）、Lua 5.4（MIT）。完整声明见项目仓库 LICENSE 与 vendor 目录。\n本客户端为社区非官方移植，不代表旧聊官网或旧聊社区。",
+                  @"OldChat iOS2 client is released under the MIT License.\nThird-party components: Monocypher (BSD-2-Clause / CC0), cJSON (MIT), Lua 5.4 (MIT). Full notices are in the repository LICENSE and vendor directory.\nThis is an unofficial community port, not affiliated with the official OldChat site or community.");
+    CGSize size=[note.text sizeWithFont:note.font constrainedToSize:CGSizeMake(span,400) lineBreakMode:UILineBreakModeWordWrap];
+    footer.frame=CGRectMake(0,0,width,MAX(52,ceil(size.height)+24));
+    [footer addSubview:note];
+    [footer layoutIfNeeded];
+    detailPage.tableView.tableFooterView=footer;
+    [detailPage.tableView reloadData];
+}
+- (void)checkForUpdates {
+    if(updateChecking)return;
+    ++ocUpdateSerial;
+    ocUpdateUID=uid;
+    [ocUpdatePage release];ocUpdatePage=[detailPage retain];
+    updateChecking=YES;
+    if([detailPage.title isEqual:OCT(@"关于旧聊",@"About OldChat")])[self renderAbout];
+    NSString *current=[[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
+    NSArray *args=[NSArray arrayWithObjects:current,[NSNumber numberWithUnsignedInteger:ocUpdateSerial],nil];
+    [NSThread detachNewThreadSelector:@selector(checkUpdateWorker:) toTarget:self withObject:args];
+}
+static void ocUpdateConnectionResponse(NSURLConnection *connection,NSURLResponse *response) {
+    ocUpdateFetchStatus=([response isKindOfClass:[NSHTTPURLResponse class]])?
+        (NSInteger)[(NSHTTPURLResponse *)response statusCode]:0;
+    if(ocUpdateFetchStatus!=200){
+        ocUpdateFetchFailed=YES;
+        ocUpdateFetchDone=YES;
+        [connection cancel];
+    }
+}
+static void ocUpdateConnectionData(NSData *data) {
+    if(ocUpdateFetchDone)return;
+    if([ocUpdateFetchData length]+[data length]>ocUpdateFetchLimit){
+        ocUpdateFetchOverLimit=YES;
+        ocUpdateFetchDone=YES;
+        [ocUpdateConnection cancel];
+        return;
+    }
+    [ocUpdateFetchData appendData:data];
+}
+static void ocUpdateConnectionFailed(void) {
+    if(!ocUpdateFetchDone){ocUpdateFetchFailed=YES;ocUpdateFetchDone=YES;}
+}
+static void ocUpdateConnectionFinished(void) {
+    ocUpdateFetchDone=YES;
+}
+- (void)checkUpdateWorker:(NSArray *)args {
+    NSAutoreleasePool *pool=[[NSAutoreleasePool alloc] init];
+    NSMutableDictionary *result=[NSMutableDictionary dictionary];
+    NSString *current=[args objectAtIndex:0];
+    NSNumber *requestID=[args objectAtIndex:1];
+    [result setObject:current forKey:@"current"];
+    [result setObject:requestID forKey:@"request"];
+    @try {
+        long long currentParts[4];NSArray *currentPre=nil;
+        if(!ocClientVersionParse(current,currentParts,&currentPre)){
+            [result setObject:@"error" forKey:@"status"];
+            [result setObject:@"invalid-current" forKey:@"detail"];
+        }else{
+        NSURL *url=[NSURL URLWithString:@"https://api.github.com/repos/ADkatel/oldchat-ios2/releases/latest"];
+        NSMutableURLRequest *httpRequest=[NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:8];
+        [httpRequest setValue:@"OldChat-iOS2" forHTTPHeaderField:@"User-Agent"];
+        [httpRequest setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+        [ocUpdateFetchData release];ocUpdateFetchData=[[NSMutableData alloc] init];
+        ocUpdateFetchDone=NO;ocUpdateFetchFailed=NO;ocUpdateFetchOverLimit=NO;
+        ocUpdateFetchStatus=0;ocUpdateFetchLimit=512*1024;
+        NSURLConnection *connection=[[NSURLConnection alloc] initWithRequest:httpRequest delegate:self startImmediately:NO];
+        ocUpdateConnection=connection;
+        [connection scheduleInRunLoop:[NSRunLoop currentRunLoop] forMode:NSDefaultRunLoopMode];
+        [connection start];
+        NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:8];
+        while(!ocUpdateFetchDone && [deadline timeIntervalSinceNow]>0){
+            NSAutoreleasePool *inner=[[NSAutoreleasePool alloc] init];
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:.05]];
+            [inner drain];
+        }
+        if(!ocUpdateFetchDone){
+            ocUpdateFetchFailed=YES;
+            [connection cancel];
+        }
+        if(ocUpdateConnection==connection)ocUpdateConnection=nil;
+        [connection release];
+        if(ocUpdateFetchOverLimit){
+            [result setObject:@"incomplete" forKey:@"status"];
+            [result setObject:@"size" forKey:@"detail"];
+        }else if(ocUpdateFetchFailed || ocUpdateFetchStatus!=200 || !ocUpdateFetchData ||
+                 [ocUpdateFetchData length]==0){
+            [result setObject:@"error" forKey:@"status"];
+        }else{
+            cJSON *root=cJSON_ParseWithLength([ocUpdateFetchData bytes],[ocUpdateFetchData length]);
+            // An invalid or non-stable response must never report an available update.
+            BOOL published=cJSON_IsObject(root) &&
+                cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root,"draft")) &&
+                cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root,"prerelease"));
+            NSString *tag=published?jsonLabel(root,"tag_name"):nil;
+            BOOL valid=NO;
+            int order=ocStableReleaseTag(tag)?ocClientCompareVersion(tag,current,&valid):0;
+            if(valid){
+                [result setObject:tag forKey:@"latest"];
+                [result setObject:(order>0?@"update":@"current") forKey:@"status"];
+                if(order>0)[result setObject:@"https://github.com/ADkatel/oldchat-ios2/releases/latest" forKey:@"url"];
+            }else{
+                [result setObject:@"error" forKey:@"status"];
+            }
+            if(root)cJSON_Delete(root);
+        }
+        [ocUpdateFetchData release];ocUpdateFetchData=nil;
+        }
+    }@catch(NSException *exception){
+        [result setObject:@"error" forKey:@"status"];
+    }
+    [self performSelectorOnMainThread:@selector(updateCheckFinished:) withObject:result waitUntilDone:NO];
+    [pool drain];
+}
+- (void)updateCheckFinished:(NSDictionary *)result {
+    NSUInteger request=number([result objectForKey:@"request"]);
+    if(request!=ocUpdateSerial)return;
+    updateChecking=NO;
+    BOOL sameAccount=(uid==ocUpdateUID);
+    BOOL samePage=sameAccount && detailNavigation && detailNavigation.topViewController==ocUpdatePage;
+    BOOL onAbout=detailNavigation && [detailPage.title isEqual:OCT(@"关于旧聊",@"About OldChat")];
+    [ocUpdatePage release];ocUpdatePage=nil;
+    if(onAbout)[self renderAbout];
+    if(!samePage)return;
+    NSString *checkStatus=field(result,@"status");
+    if([checkStatus isEqual:@"error"]){
+        [self notify:OCT(@"检查更新失败",@"Update check failed") message:OCT(@"无法连接 GitHub 或响应格式异常，请稍后重试。",@"Could not reach GitHub or the response was invalid. Try again later.")];
+        return;
+    }
+    if([checkStatus isEqual:@"incomplete"]){
+        NSString *why=OCT(@"响应超过 512 KiB，已中止读取。",@"The response exceeded 512 KiB and reading was stopped.");
+        [self notify:OCT(@"检查结果不完整",@"Update check incomplete")
+               message:[NSString stringWithFormat:OCT(@"%@ 无法确认当前版本是否最新，请前往 GitHub 发布页查看。",@"%@ Could not confirm whether this is the latest version. See the GitHub release page."),why]];
+        return;
+    }
+    NSString *current=ocDisplayVersion();
+    NSString *latest=field(result,@"latest") ?: current;
+    if([checkStatus isEqual:@"update"]){
+        NSString *url=field(result,@"url");
+        [self notify:[NSString stringWithFormat:OCT(@"发现新版本 %@",@"New version %@"),latest]
+               message:[NSString stringWithFormat:OCT(@"当前版本 %@。\n请前往 GitHub 发布页查看；旧聊不会自动下载或安装更新。%@",@"Current version %@.\nSee the GitHub release page; OldChat will not download or install updates automatically.%@"),current,url?[NSString stringWithFormat:@"\n%@",url]:@""]];
+    }else{
+        [self notify:OCT(@"已是最新版本",@"You're up to date") message:[NSString stringWithFormat:OCT(@"当前版本 %@。",@"Current version %@."),current]];
+    }
+}
+- (void)exportDiagnosticLogs {
+    if(exportingLogs)return;
+    ++ocDiagnosticSerial;
+    ocDiagnosticUID=uid;
+    [ocDiagnosticPage release];ocDiagnosticPage=[detailPage retain];
+    exportingLogs=YES;
+    if([detailPage.title isEqual:OCT(@"关于旧聊",@"About OldChat")])[self renderAbout];
+    UIDevice *device=[UIDevice currentDevice];
+    CGSize size=screen.bounds.size;
+    NSString *model=[device model] ?: @"";
+    NSString *system=[device systemVersion] ?: @"";
+    NSArray *args=[NSArray arrayWithObjects:OCDataRoot(),cacheRoot ?: @"",
+        ocDisplayVersion(),
+        model,system,
+        [NSString stringWithFormat:@"%.0fx%.0f",size.width,size.height],
+        [NSNumber numberWithUnsignedInteger:ocDiagnosticSerial],nil];
+    [NSThread detachNewThreadSelector:@selector(exportDiagnosticsWorker:) toTarget:self withObject:args];
+}
+- (void)exportDiagnosticsWorker:(NSArray *)args {
+    NSAutoreleasePool *pool=[[NSAutoreleasePool alloc] init];
+    NSString *root=[args objectAtIndex:0],*library=[args objectAtIndex:1];
+    NSMutableString *report=[NSMutableString string];
+    NSDateFormatter *fmt=[[[NSDateFormatter alloc] init] autorelease];
+    [fmt setDateFormat:@"yyyy-MM-dd HH:mm:ss"];
+    [report appendFormat:@"OldChat iOS2 diagnostic logs\nVersion: %@\nDevice: %@\nSystem: %@\nScreen: %@\nTier: %u\nGenerated: %@\n\n",
+        [args objectAtIndex:2],[args objectAtIndex:3],[args objectAtIndex:4],[args objectAtIndex:5],devicePolicy.tier,[fmt stringFromDate:[NSDate date]]];
+    NSArray *names=[NSArray arrayWithObjects:@"device-policy.txt",@"startup-state.txt",@"navigation-timing.txt",@"scroll-timing.txt",@"list-timing.txt",
+        @"emoji-probe.txt",@"session-health.txt",@"session-save.txt",@"audio-health.txt",@"sync-health.txt",@"presence-health.txt",@"mini-health.txt",
+        @"moments-health.txt",@"member-count.txt",@"pad-detail.txt",@"pad-coins.txt",@"pad-viewer.txt",@"pad-photo.txt",@"tablet-layout.txt",
+        @"draft-picker.txt",@"sheet-touch.txt",@"exception.txt",nil];
+    NSFileManager *fm=[NSFileManager defaultManager];
+    NSUInteger remaining=512*1024;
+    for(NSString *name in names){
+        if(!remaining)break;
+        NSString *path=[root stringByAppendingPathComponent:[NSString stringWithFormat:@"tmp/%@",name]];
+        if(![fm fileExistsAtPath:path] && [library length])
+            path=[library stringByAppendingPathComponent:name];
+        if(![fm fileExistsAtPath:path])continue;
+        NSUInteger cap=MIN((NSUInteger)131072,remaining);
+        BOOL truncated=NO;
+        NSData *data=ocDiagnosticReadCapped(path,cap,&truncated);
+        if(!data)continue;
+        remaining-=MIN(remaining,[data length]);
+        NSString *content=nil;
+        if([name isEqual:@"exception.txt"]){
+            content=ocSanitizedExceptionText(data);
+            truncated=NO;
+        }else{
+            content=[[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] autorelease];
+        }
+        if(!content)continue;
+        [report appendFormat:@"\n===== %@ =====\n%@%@\n",name,content,truncated?@"\n[truncated]\n":@""];
+    }
+    NSString *folder=[root stringByAppendingPathComponent:@"Documents/Logs"];
+    if(![fm fileExistsAtPath:folder])[fm createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
+    chmod([folder fileSystemRepresentation],0700);
+    NSDateFormatter *stamp=[[[NSDateFormatter alloc] init] autorelease];
+    [stamp setDateFormat:@"yyyyMMdd-HHmmss"];
+    NSString *filename=[NSString stringWithFormat:@"diagnostics-%@-%@.txt",[args objectAtIndex:2],[stamp stringFromDate:[NSDate date]]];
+    NSString *path=[folder stringByAppendingPathComponent:filename];
+    BOOL ok=[report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    if(ok)chmod([path fileSystemRepresentation],0600);
+    NSArray *result=[NSArray arrayWithObjects:[NSNumber numberWithBool:ok],filename,[args objectAtIndex:6],nil];
+    [self performSelectorOnMainThread:@selector(exportDiagnosticsFinished:) withObject:result waitUntilDone:NO];
+    [pool drain];
+}
+- (void)exportDiagnosticsFinished:(NSArray *)result {
+    NSUInteger request=number([result objectAtIndex:2]);
+    if(request!=ocDiagnosticSerial)return;
+    exportingLogs=NO;
+    BOOL ok=[[result objectAtIndex:0] boolValue];
+    BOOL sameAccount=(uid==ocDiagnosticUID);
+    BOOL samePage=sameAccount && detailNavigation && detailNavigation.topViewController==ocDiagnosticPage;
+    BOOL onAbout=detailNavigation && [detailPage.title isEqual:OCT(@"关于旧聊",@"About OldChat")];
+    [ocDiagnosticPage release];ocDiagnosticPage=nil;
+    if(onAbout)[self renderAbout];
+    if(!samePage)return;
+    if(!ok){
+        [self notify:OCT(@"日志导出失败",@"Log export failed") message:OCT(@"请检查可用空间后重试。",@"Check free space and try again.")];
+        return;
+    }
+    NSString *relative=[NSString stringWithFormat:@"Documents/Logs/%@",[result objectAtIndex:1]];
+    [ocLastDiagnosticPath release];ocLastDiagnosticPath=[relative copy];
+    ocLastDiagnosticUID=uid;
+    if(onAbout)[self renderAbout];
+    [self notify:OCT(@"诊断日志已导出",@"Diagnostic logs saved")
+           message:[NSString stringWithFormat:OCT(@"文件：%@\n如需复制路径，请点击“复制最近导出的日志路径”。请先检查内容再分享。",@"File: %@\nTo copy the path, tap “Copy last diagnostic path”. Review before sharing."),relative]];
+}
 - (void)profileTap:(UIButton *)sender {
     if(number(detailUser)!=uid || !token || busy || mediaNavigation || photoPicker)return;
     if(sender.tag==1103){[self openContactForm:[NSNumber numberWithInt:11]];return;}
     profileImageMode=sender.tag==1102?1:2;emojiMode=3;[self openFreshAlbum];
 }
 - (void)renderGeneral {
+#if OC_MODERN_SDK
+    detailPage.editsPadSplit=tabletLayout;
+#endif
     detailPage.title=OCT(@"通用",@"General");[detailRows removeAllObjects];
     detailPage.tableView.tableFooterView=nil;
     [self profileSetting:OCT(@"关闭动画",@"Disable animations") key:@"disableMotion" identifier:[NSNumber numberWithInt:1] enabled:!ocMotion];
+    if(tabletLayout)[self profileSetting:OCT(@"竖屏保留侧栏",@"Keep sidebar in portrait") key:@"keepPadPortraitSidebar" identifier:[NSNumber numberWithInt:1]
+        enabled:OCPadKeepPortraitSidebar];
     [self detailRow:OCT(@"管理存储空间",@"Manage storage") value:nil action:@"storage" identifier:nil];
     [self detailRow:OCT(@"导出聊天记录",@"Export chats") value:OCT(@"按会话导出本机记录为 TXT",@"Save local chats as TXT") action:@"exportList" identifier:nil];
+    [self detailRow:OCT(@"关于旧聊",@"About OldChat") value:nil action:@"about" identifier:nil];
     [detailPage.tableView reloadData];
 }
 - (void)backGeneral {
@@ -125,6 +426,14 @@ static int cacheClass(NSString *name,long long account) {
 - (BOOL)chooseSetting:(NSString *)action identifier:(NSNumber *)identifier {
     if([action isEqual:@"editBio"] && number(detailUser)==uid)[self openContactForm:[NSNumber numberWithInt:12]];
     else if([action isEqual:@"general"]){[self prepareSettingsChild:OCT(@"通用",@"General")];[self renderGeneral];[self pushDetailChild];}
+    else if([action isEqual:@"about"]){[self generalChild:OCT(@"关于旧聊",@"About OldChat")];[self renderAbout];[self pushDetailChild];}
+    else if([action isEqual:@"openGitHub"])[self openProjectHome];
+    else if([action isEqual:@"checkUpdate"])[self checkForUpdates];
+    else if([action isEqual:@"exportLogs"])[self exportDiagnosticLogs];
+    else if([action isEqual:@"copyDiagnosticPath"] && [ocLastDiagnosticPath length] && ocLastDiagnosticUID==uid){
+        [self copyTextToClipboard:ocLastDiagnosticPath];
+        [self notify:OCT(@"路径已复制",@"Path copied") message:ocLastDiagnosticPath];
+    }
     else if([action isEqual:@"storage"]){[self generalChild:OCT(@"管理存储空间",@"Manage storage")];[self renderStorage];[self pushDetailChild];}
     else if([action isEqual:@"retention"])[self retentionPrompt];
     else if([action isEqual:@"language"]){
@@ -174,7 +483,7 @@ static NSString *exportVisibleLine(NSDictionary *row,NSDictionary *people,NSDate
             if(cJSON_IsArray(items))cJSON_ArrayForEach(item,items){
                 cJSON *obj=cJSON_GetObjectItemCaseSensitive(item,"body");
                 NSDictionary *part=transcriptPart(jsonLabel(item,"body") ?: jsonLabel(item,"text"),jsonLabel(item,"type") ?: [NSString stringWithFormat:@"%lld",jsonInteger(item,"type")],cJSON_IsObject(obj)?obj:NULL);
-                [lines appendFormat:@"\\r\\n%@ · %@",jsonLabel(item,"sender") ?: OCT(@"成员",@"Member"),transcriptLine(part)];
+                [lines appendFormat:@"\r\n%@ · %@",jsonLabel(item,"sender") ?: OCT(@"成员",@"Member"),transcriptLine(part)];
             }
             cJSON_Delete(bundle);content=lines;
         }else if(raw && (type==1 || type==7 || type==8 || type==5)){

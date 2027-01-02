@@ -1,3 +1,4 @@
+#include <math.h>
 #ifndef OLDCHAT_PLATFORM_H
 #define OLDCHAT_PLATFORM_H
 #import <Foundation/Foundation.h>
@@ -73,6 +74,18 @@ static inline unsigned OCMemberDeltaLimit(BOOL cached, BOOL more, long long curs
     if(!more)return advertised>cursor?page:0;
     return shown<goal?(unsigned)MIN(goal-shown,page):0;
 }
+// Sheet and split widths are UIKit content bounds, never screen coordinates.
+typedef struct { unsigned columns; double inset,moreY,height,buttonLeft,buttonWidth; } OCPhotoGridMetrics;
+static inline OCPhotoGridMetrics OCPhotoGridLayout(double width,NSUInteger count,BOOL more){
+    unsigned columns=width>=78?(unsigned)(width/78):1;
+    if(columns>10)columns=10;
+    double inset=floor((width-(columns*78-8))/2);
+    double end=12+((count+columns-1)/columns)*78;
+    double buttonWidth=MIN(320,MAX(0,width-20));
+    OCPhotoGridMetrics metrics={columns,MAX(0,inset),end,end+(more?50:0),
+                                floor((width-buttonWidth)/2),buttonWidth};
+    return metrics;
+}
 static inline NSUInteger OCTrimCount(NSUInteger count,NSUInteger keep,NSUInteger step){
     return step && count>keep?((count-keep)/step)*step:0;
 }
@@ -81,14 +94,46 @@ static inline double OCScanDelay(double elapsed,unsigned ms) {
     return elapsed>=0 && elapsed<interval ? interval-elapsed : 0;
 }
 typedef struct { double left,width,tableY,tableHeight,composerY; } OCMainLayout;
+// A few iPad users prefer the old always-split layout in portrait as well.
+// Main loads this preference once; geometry helpers remain the single source
+// of truth for both split and non-split frames.
+static BOOL OCPadKeepPortraitSidebar=NO;
 static inline BOOL OCSplitPad(BOOL pad,double w,double h) {
-    return pad && w>=700 && w>h;
+    return pad && w>=700 && (w>h || OCPadKeepPortraitSidebar);
 }
 // The master never lies underneath a hit-testable overlay, even during pushes.
 typedef struct { double left,width; } OCDetailFrame;
-static inline OCDetailFrame OCDetailFrames(double w,double h,BOOL hasMaster) {
-    double left=OCSplitPad(hasMaster,w,h)?321:0;
+// Root navigation moves a single, already mounted viewport. Native children
+// push inside their existing stack, and modal sheets use UIKit presentation.
+enum { OCRootSlideMS = 260 };
+static inline BOOL OCUsesDetailPane(BOOL tablet,BOOL signedIn,double width,double height){
+    return signedIn && OCSplitPad(tablet,width,height);
+}
+static inline double OCMasterWidth(BOOL split,double width){return split?320:width;}
+// The stage may already be parked behind the full-width master even when
+// the portrait preference is off. Do not run the orientation test twice.
+static inline OCDetailFrame OCResolvedColumn(double w,BOOL split) {
+    double left=split?321:0;
     return (OCDetailFrame){left,w-left};
+}
+static inline OCDetailFrame OCDetailFrames(double w,double h,BOOL hasMaster) {
+    return OCResolvedColumn(w,OCSplitPad(hasMaster,w,h));
+}
+// During a preference change the whole master translates as a rigid unit.
+// Its trailing separator and the leading edge of the pane share one seam.
+static inline OCDetailFrame OCSlidingMaster(OCDetailFrame pane) {
+    return (OCDetailFrame){pane.left-321,320};
+}
+// General owns both endpoints, including the time BEFORE a switch event.
+// Elsewhere compact portrait still has a normal full-width primary list.
+static inline OCDetailFrame OCPadMasterFrame(double width,BOOL split,BOOL editingSplit) {
+    if(editingSplit)return OCSlidingMaster(OCResolvedColumn(width,split));
+    return (OCDetailFrame){0,OCMasterWidth(split,width)};
+}
+static inline NSString *OCPadRootKey(NSInteger tab,NSString *route,NSUInteger index) {
+    if(tab==2)return [@"discover:" stringByAppendingString:[route length]?route:@"moments"];
+    if(tab==3)return [NSString stringWithFormat:@"me:%lu",(unsigned long)index];
+    return nil;
 }
 // Only explicit entry calls this. Idle timers cannot create a refresh.
 // Actual UIKit content width excludes grouped margins and any disclosure.
@@ -107,6 +152,11 @@ enum { OCReadingWidth=560 };
 static inline double OCRowExtra(double width,BOOL grouped){
     return MAX(0,width-320-((width>480 && grouped)?80:0));
 }
+// Short setting values may sit beside their title. Theme statuses always
+// occupy the same subtitle baseline, regardless of locale or selection.
+static inline BOOL OCServiceInline(BOOL theme,BOOL link,BOOL avatar,NSUInteger name,NSUInteger detail){
+    return !theme && !link && !avatar && detail>0 && detail<=11 && name<7;
+}
 static inline double OCServiceLineWidth(double width,BOOL grouped,BOOL link,BOOL avatar){
     double available=(link?269:273)+OCRowExtra(width,grouped)-(avatar?59:11);
     return link?available:OCContentMeasure(available,0,OCReadingWidth);
@@ -122,8 +172,9 @@ static inline double OCActivityLeft(double width,BOOL hasAction){
 static inline double OCAlignedRight(double width,double trailing){
     return MAX(0,width-12-(trailing>0?trailing+8:0));
 }
-static inline BOOL OCRefreshOnOpen(BOOL cached,BOOL sameScope,double elapsed){
-    return !cached || !sameScope || elapsed<0 || elapsed>=8;
+// The caller selects an account- and author-specific snapshot first.
+static inline BOOL OCRefreshOnOpen(BOOL cached){
+    return !cached;
 }
 static inline BOOL OCFeedPull(double y,double content,double height,double top,double bottom){
     double end=content+bottom-height;
